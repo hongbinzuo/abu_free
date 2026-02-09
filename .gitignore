@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+data/images/
+data/db/
+data/db_clean/
+data/charts/
+data/notes/
+*.pyc
+.env
+layout_debug_*.png

@@ -1,0 +1,21 @@
+# PDF Processing
+pymupdf>=1.23.0
+Pillow>=10.0.0
+
+# Data & Math
+numpy>=1.24.0
+pandas>=2.0.0
+
+# Machine Learning & Computer Vision
+torch>=2.0.0
+torchvision>=0.15.0
+transformers>=4.30.0
+sentence-transformers>=2.2.2
+faiss-cpu>=1.7.4
+
+# Charting (for later comparison)
+mplfinance>=0.12.9b7
+
+# Utilities
+tqdm>=4.65.0  # Progress bar
+python-dotenv>=1.0.0
