@@ -1,15 +1,11 @@
-import fitz  # PyMuPDF
 import os
-from pathlib import Path
-from tqdm import tqdm
 import time
 
-# Configuration
-PDF_PATH = r"C:\baidunetdiskdownload\阿布图表百科全书8800合并版-原版.pdf"
-OUTPUT_DIR = Path("data/images")
-ZOOM_X = 2.0  # Horizontal zoom (2.0 = 200% resolution)
-ZOOM_Y = 2.0  # Vertical zoom
-LIMIT = 1000  # Set to None to process all pages
+import fitz  # PyMuPDF
+from tqdm import tqdm
+
+from config import IMAGE_DIR, PDF_PAGE_LIMIT, PDF_PATH, ZOOM_X, ZOOM_Y
+
 
 def convert_pdf_to_images(pdf_path, output_dir):
     """
@@ -31,10 +27,10 @@ def convert_pdf_to_images(pdf_path, output_dir):
 
     total_pages = len(doc)
     print(f"Total pages: {total_pages}")
-    
-    if LIMIT:
-        print(f"Test Mode: Processing only first {LIMIT} pages.")
-        pages_to_process = min(total_pages, LIMIT)
+
+    if PDF_PAGE_LIMIT:
+        print(f"Test Mode: Processing only first {PDF_PAGE_LIMIT} pages.")
+        pages_to_process = min(total_pages, PDF_PAGE_LIMIT)
     else:
         pages_to_process = total_pages
 
@@ -48,30 +44,31 @@ def convert_pdf_to_images(pdf_path, output_dir):
     for i in tqdm(range(pages_to_process), desc="Converting Pages"):
         try:
             page = doc.load_page(i)  # number of page
-            
+
             # Convert to pixmap (image)
             pix = page.get_pixmap(matrix=mat)
-            
+
             # Save path: data/images/page_0001.png
-            output_filename = output_dir / f"page_{i+1:05d}.png"
-            
+            output_filename = output_dir / f"page_{i + 1:05d}.png"
+
             # Save
             pix.save(str(output_filename))
-            
+
             # Optional: Clear memory explicitly if needed (PyMuPDF handles this well usually)
             del pix
             del page
 
         except Exception as e:
-            print(f"Error processing page {i+1}: {e}")
+            print(f"Error processing page {i + 1}: {e}")
             continue
 
     end_time = time.time()
     duration = end_time - start_time
     print(f"\nConversion complete!")
     print(f"Time taken: {duration:.2f} seconds")
-    print(f"Average time per page: {duration/total_pages:.4f} seconds")
+    print(f"Average time per page: {duration / pages_to_process:.4f} seconds")
     doc.close()
 
+
 if __name__ == "__main__":
-    convert_pdf_to_images(PDF_PATH, OUTPUT_DIR)
+    convert_pdf_to_images(PDF_PATH, IMAGE_DIR)

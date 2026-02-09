@@ -12,6 +12,8 @@ torchvision>=0.15.0
 transformers>=4.30.0
 sentence-transformers>=2.2.2
 faiss-cpu>=1.7.4
+opencv-python>=4.8.0
+pytesseract>=0.3.10
 
 # Charting (for later comparison)
 mplfinance>=0.12.9b7
@@ -19,3 +21,9 @@ mplfinance>=0.12.9b7
 # Utilities
 tqdm>=4.65.0  # Progress bar
 python-dotenv>=1.0.0
+
+# Exchange API
+ccxt
+
+# Database
+duckdb>=0.9.0
