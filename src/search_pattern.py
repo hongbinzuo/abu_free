@@ -8,7 +8,7 @@ from PIL import Image
 import matplotlib.pyplot as plt
 
 # Configuration
-DB_DIR = Path("data/db")
+DB_DIR = Path("data/db_clean")
 INDEX_PATH = DB_DIR / "index.faiss"
 META_PATH = DB_DIR / "index_meta.json"
 MODEL_NAME = "clip-ViT-B-32"

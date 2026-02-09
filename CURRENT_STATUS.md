@@ -1,7 +1,7 @@
 # Abu Chart Pattern Analysis System - Current Status
 
 **Date:** 2026-02-09
-**Status:** Phase 2 (Advanced Processing & Git Setup)
+**Status:** Phase 3 (Ready for Deployment & Scaling)
 
 ## 1. System Architecture
 We are building a **Fractal Trading System** that compares live market data against a historical database of 9,000+ annotated charts.
@@ -25,15 +25,19 @@ We are building a **Fractal Trading System** that compares live market data agai
     *   Successfully detected Chart vs. Text regions.
 *   [x] **Advanced Pipeline:**
     *   Created `src/process_dataset.py` to handle Chart Cropping + OCR + Indexing in one go.
+*   [x] **Full Processing (1k Batch):**
+    *   Processed 1,000 images.
+    *   Created clean chart database in `data/db_clean`.
+    *   Extracted notes to `data/notes/`.
+*   [x] **Git Repository:** Pushed to `https://github.com/hongbinzuo/abu_free`.
 
-### Pending / In Progress
-*   [ ] **Run Full Processing:** Execute `src/process_dataset.py` on the 1,000 page dataset.
-*   [ ] **Git Repository:** Initializing local repo and pushing to remote.
+### Findings
+*   **Identical Charts:** The system correctly identified that pages 87, 88, and 89 share the exact same chart image (Score 1.0) but have different text notes. This proves the separation logic is valuable.
 
 ## 3. Technical Decisions
 *   **Separation of Concerns:** We decided to split the PDF pages into "Visual Data" (Charts) and "Semantic Data" (Notes). This prevents the AI from matching text shapes instead of chart patterns.
 *   **Hybrid Search:** Future searches can combine "Visual Similarity" (looks like a wedge) with "Text Search" (notes mention 'wedge').
 
 ## 4. Next Steps
-1.  **Git:** Commit all code.
-2.  **Process:** Run the new processing pipeline.
+1.  **Scale Up:** Process the remaining 8,000 pages.
+2.  **UI:** Build a simple web interface (Streamlit or React) to upload a chart and see matches + notes.
