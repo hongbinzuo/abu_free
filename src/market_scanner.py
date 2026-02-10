@@ -11,6 +11,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import os
+
 import ccxt
 import mplfinance as mpf
 import pandas as pd
@@ -25,6 +27,8 @@ CHART_DIR = CHARTS_SCAN_DIR
 TIMEFRAME = "1h"
 LIMIT = 100
 REPORT_PATH = Path("scan_report.pdf")
+HTML_REPORT_PATH = Path("scan_report.html")
+TXT_REPORT_PATH = Path("scan_report.txt")
 
 STABLECOINS = [
     "USDT",
@@ -931,6 +935,200 @@ def _draw_indicators_box(draw, m, margin_x, y, page_width, fonts):
     )
 
 
+def generate_html_report(candidates, output_path=HTML_REPORT_PATH):
+    """Generate an HTML trading plan report with embedded chart images."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    html_parts = []
+
+    # HTML head and CSS
+    html_parts.append(f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Trading Plan Report - {timestamp}</title>
+<style>
+body {{ font-family: 'Microsoft YaHei', sans-serif; background: #f8f9fa; margin: 0; padding: 20px; }}
+.header {{ text-align: center; padding: 20px; background: #1a237e; color: white; border-radius: 8px; margin-bottom: 30px; }}
+.coin-card {{ background: white; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); margin-bottom: 30px; overflow: hidden; }}
+.coin-title {{ background: #1a237e; color: white; padding: 15px 20px; font-size: 20px; }}
+.coin-subtitle {{ color: #ccc; font-size: 14px; margin-top: 5px; }}
+.coin-body {{ padding: 20px; }}
+.chart-img {{ width: 100%; max-width: 900px; border: 1px solid #ddd; border-radius: 4px; }}
+.plan-box {{ background: #f5f5f5; border: 1px solid #ddd; border-radius: 6px; padding: 15px 20px; margin: 15px 0; }}
+.plan-box h3 {{ color: #d32f2f; margin: 0 0 10px 0; }}
+.plan-row {{ margin: 5px 0; font-size: 14px; }}
+.entry {{ color: #2e7d32; }}
+.stop {{ color: #c62828; }}
+.target {{ color: #1565c0; }}
+.section-title {{ color: #1a237e; font-size: 16px; font-weight: bold; margin: 20px 0 10px 0; border-bottom: 2px solid #1a237e; padding-bottom: 5px; }}
+.ref-chart {{ display: flex; gap: 15px; margin: 10px 0; padding: 10px; background: #fafafa; border: 1px solid #eee; border-radius: 4px; }}
+.ref-chart img {{ width: 280px; height: auto; border: 1px solid #ddd; border-radius: 4px; flex-shrink: 0; }}
+.ref-chart .notes {{ font-size: 12px; color: #333; line-height: 1.6; }}
+.rule-box {{ background: #fafafa; border-left: 3px solid #1a237e; padding: 10px 15px; margin: 8px 0; font-size: 13px; line-height: 1.6; }}
+.rule-source {{ color: #888; font-size: 11px; margin-bottom: 4px; }}
+</style>
+</head>
+<body>
+<div class="header">
+<h1>Trading Plan Report</h1>
+<p>{timestamp} | {len(candidates)} signals | Timeframe: {TIMEFRAME}</p>
+</div>
+""")
+
+    _build_html_cards(html_parts, candidates)
+
+    html_parts.append("</body></html>")
+
+    with open(str(output_path), "w", encoding="utf-8") as f:
+        f.write("\n".join(html_parts))
+    print(f"HTML report saved to: {output_path}")
+
+
+def _build_html_cards(html_parts, candidates):
+    """Build HTML cards for each candidate."""
+    for c in candidates:
+        setup = c["setup"]
+        chart_path = c["chart_path"]
+        # Use relative path for images
+        chart_rel = os.path.relpath(chart_path).replace("\\", "/")
+
+        html_parts.append(f"""<div class="coin-card">
+<div class="coin-title">{c["symbol"]}
+<div class="coin-subtitle">Price: {c["price"]} | ATR: {setup["atr"]} | {setup.get("analysis_notes", "")}</div>
+</div>
+<div class="coin-body">
+<img class="chart-img" src="{chart_rel}" alt="{c["symbol"]} chart">
+""")
+        # Trading plan box
+        _build_html_plan(html_parts, setup)
+        # Similar charts section
+        _build_html_similar_charts(html_parts, setup)
+        # Trading rules section
+        _build_html_rules(html_parts, setup)
+
+        html_parts.append("</div></div>")
+
+
+def _build_html_plan(html_parts, setup):
+    """Build the trading plan HTML box."""
+    html_parts.append(f"""<div class="plan-box">
+<h3>=== 交易计划 (Trading Plan) ===</h3>
+<div class="plan-row">策略方向: {setup["direction"]}</div>
+<div class="plan-row">交易模式: {setup["strategy"]}</div>
+<div class="plan-row entry">建议入场: {setup["entry"]}</div>
+<div class="plan-row stop">止损参考: {setup["stop_loss"]}</div>
+<div class="plan-row target">止盈目标: {setup["target"]}</div>
+</div>""")
+
+
+def _build_html_similar_charts(html_parts, setup):
+    """Build the similar historical charts HTML section."""
+    similar = setup.get("similar_charts", [])
+    if not similar:
+        return
+    html_parts.append(
+        f'<div class="section-title">相似历史图表 ({len(similar)} matches)</div>'
+    )
+    for sc in similar:
+        chart_path = sc.get("chart_path", "")
+        notes = sc.get("notes", "")
+        preview = sc.get("preview", "")
+        img_html = ""
+        if chart_path and os.path.exists(chart_path):
+            rel = os.path.relpath(chart_path).replace("\\", "/")
+            img_html = f'<img src="{rel}" alt="reference chart">'
+        text = notes if notes else preview
+        text_escaped = text.replace("&", "&amp;").replace("<", "&lt;")
+        html_parts.append(f"""<div class="ref-chart">
+{img_html}
+<div class="notes">{text_escaped}</div>
+</div>""")
+
+
+def _build_html_rules(html_parts, setup):
+    """Build the trading rules HTML section."""
+    rules = setup.get("trading_rules", [])
+    if not rules:
+        return
+    html_parts.append(
+        f'<div class="section-title">交易规则参考 ({len(rules)} rules)</div>'
+    )
+    for tr in rules:
+        source = tr.get("source", "")
+        page = tr.get("page", "")
+        text = tr.get("text", "")
+        text_escaped = text.replace("&", "&amp;").replace("<", "&lt;")
+        src_label = f"[{source}, p.{page}]" if source else ""
+        html_parts.append(f"""<div class="rule-box">
+<div class="rule-source">{src_label}</div>
+{text_escaped}
+</div>""")
+
+
+def generate_txt_report(candidates, output_path=TXT_REPORT_PATH):
+    """Generate a plain text trading plan report."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    lines = []
+    lines.append("=" * 70)
+    lines.append(f"  TRADING PLAN REPORT - {timestamp}")
+    lines.append(f"  {len(candidates)} signals | Timeframe: {TIMEFRAME}")
+    lines.append("=" * 70)
+
+    for i, c in enumerate(candidates):
+        setup = c["setup"]
+        lines.append("")
+        lines.append(f"[{i + 1}/{len(candidates)}] {c['symbol']}")
+        lines.append(f"  Price: {c['price']}  |  ATR: {setup['atr']}")
+        lines.append(f"  {setup.get('analysis_notes', '')}")
+        lines.append("-" * 50)
+        _build_txt_plan(lines, setup)
+        _build_txt_similar(lines, setup)
+        _build_txt_rules(lines, setup)
+        lines.append("=" * 70)
+
+    with open(str(output_path), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print(f"TXT report saved to: {output_path}")
+
+
+def _build_txt_plan(lines, setup):
+    lines.append("  [Trading Plan]")
+    lines.append(f"    Direction: {setup['direction']}")
+    lines.append(f"    Strategy:  {setup['strategy']}")
+    lines.append(f"    Entry:     {setup['entry']}")
+    lines.append(f"    Stop Loss: {setup['stop_loss']}")
+    lines.append(f"    Target:    {setup['target']}")
+
+
+def _build_txt_similar(lines, setup):
+    similar = setup.get("similar_charts", [])
+    if not similar:
+        return
+    lines.append(f"  [Similar Charts: {len(similar)} matches]")
+    for si, sc in enumerate(similar):
+        notes = sc.get("notes", "") or sc.get("preview", "")
+        wrapped = textwrap.wrap(notes[:400], width=60)
+        lines.append(f"    Match {si + 1}:")
+        for line in wrapped:
+            lines.append(f"      {line}")
+
+
+def _build_txt_rules(lines, setup):
+    rules = setup.get("trading_rules", [])
+    if not rules:
+        return
+    lines.append(f"  [Trading Rules: {len(rules)} rules]")
+    for ri, tr in enumerate(rules):
+        source = tr.get("source", "")
+        page = tr.get("page", "")
+        text = tr.get("text", "")
+        ref = f" [{source}, p.{page}]" if source else ""
+        lines.append(f"    Rule {ri + 1}{ref}:")
+        wrapped = textwrap.wrap(text[:400], width=60)
+        for line in wrapped:
+            lines.append(f"      {line}")
+
+
 def scan_market():
     # Define the requested rank ranges
     # Top 10, 100-110, 300-310, 600-610, 1200-1210, 2000-2010
@@ -1014,9 +1212,11 @@ def scan_market():
     else:
         print("未检测到特定形态。")
 
-    # Generate trading plan PDF for coins with detected opportunities
+    # Generate reports for coins with detected opportunities
     if candidates:
-        print("\n正在生成交易计划报告 (Generating trading plan report)...")
+        print("\n正在生成交易计划报告 (Generating trading plan reports)...")
+        generate_html_report(candidates, HTML_REPORT_PATH)
+        generate_txt_report(candidates, TXT_REPORT_PATH)
         generate_pdf_report(candidates, REPORT_PATH)
 
 

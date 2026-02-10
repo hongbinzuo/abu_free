@@ -9,6 +9,7 @@ from sentence_transformers import SentenceTransformer
 from config import DB_CLEAN_DIR, VISUAL_MODEL_NAME
 
 INDEX_PATH = DB_CLEAN_DIR / "index.faiss"
+META_PATH = DB_CLEAN_DIR / "index_meta.json"
 
 
 def search_similar_charts(query_image_path, top_k=5, show_vector=False):
@@ -71,12 +72,6 @@ if __name__ == "__main__":
         "image_path",
         type=str,
         help="Path to the query image (e.g., current_market.png)",
-    )
-    parser.add_argument(
-        "--top_k", type=int, default=5, help="Number of results to return"
-    )
-    parser.add_argument(
-        "--show_vector", action="store_true", help="Display the vector embedding"
     )
     parser.add_argument(
         "--top_k", type=int, default=5, help="Number of results to return"

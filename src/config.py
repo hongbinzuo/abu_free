@@ -15,10 +15,8 @@ KNOWLEDGE_SOURCE_DIR = Path(
     os.getenv("KNOWLEDGE_SOURCE_DIR", r"C:\baidunetdiskdownload")
 )
 
-# Tesseract OCR
-TESSERACT_CMD = os.getenv(
-    "TESSERACT_CMD", r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-)
+# OCR settings (RapidOCR via ONNX Runtime)
+OCR_CONFIDENCE_THRESHOLD = float(os.getenv("OCR_CONFIDENCE", "0.5"))
 
 # Font for PDF report
 FONT_PATH = os.getenv("FONT_PATH", r"C:\Windows\Fonts\msyh.ttc")
@@ -29,8 +27,11 @@ VISUAL_MODEL_NAME = "clip-ViT-B-32"
 # Text model for knowledge base
 TEXT_MODEL_NAME = "all-MiniLM-L6-v2"
 
+# Project root (parent of src/)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
 # Data directories
-DATA_DIR = Path("data")
+DATA_DIR = PROJECT_ROOT / "data"
 IMAGE_DIR = DATA_DIR / "images"
 CHARTS_DIR = DATA_DIR / "charts"
 CHARTS_SCAN_DIR = DATA_DIR / "charts_scan"

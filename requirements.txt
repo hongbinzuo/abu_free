@@ -13,7 +13,7 @@ transformers>=4.30.0
 sentence-transformers>=2.2.2
 faiss-cpu>=1.7.4
 opencv-python>=4.8.0
-pytesseract>=0.3.10
+rapidocr-onnxruntime>=1.2.0
 
 # Charting (for later comparison)
 mplfinance>=0.12.9b7

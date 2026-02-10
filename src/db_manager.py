@@ -56,7 +56,8 @@ class DBManager:
             )
         """)
 
-        self.conn.execute("CREATE SEQUENCE IF NOT EXISTS plan_id_seq START 1")
+        # Drop legacy sequence if it exists
+        self.conn.execute("DROP SEQUENCE IF EXISTS plan_id_seq")
 
     def close(self):
         """Close the persistent connection."""
@@ -98,7 +99,9 @@ class DBManager:
 
     def save_trading_plan(self, plan_data):
         """Save a generated trading plan."""
-        next_id = self.conn.execute("SELECT nextval('plan_id_seq')").fetchone()[0]
+        next_id = self.conn.execute(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM trading_plans"
+        ).fetchone()[0]
 
         query = """
             INSERT INTO trading_plans (

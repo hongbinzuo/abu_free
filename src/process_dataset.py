@@ -3,8 +3,8 @@ import json
 import cv2
 import faiss
 import numpy as np
-import pytesseract
 from PIL import Image
+from rapidocr_onnxruntime import RapidOCR
 from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
 
@@ -13,7 +13,7 @@ from config import (
     DB_CLEAN_DIR,
     IMAGE_DIR,
     NOTES_DIR,
-    TESSERACT_CMD,
+    OCR_CONFIDENCE_THRESHOLD,
     VISUAL_MODEL_NAME,
 )
 
@@ -21,7 +21,15 @@ from config import (
 INDEX_PATH = DB_CLEAN_DIR / "index.faiss"
 META_PATH = DB_CLEAN_DIR / "index_meta.json"
 
-pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+# OCR engine (lazy-initialized, reused across all pages)
+_ocr_engine = None
+
+
+def get_ocr_engine():
+    global _ocr_engine
+    if _ocr_engine is None:
+        _ocr_engine = RapidOCR()
+    return _ocr_engine
 
 
 def setup_dirs():
@@ -59,9 +67,8 @@ def process_image(img_path):
 
     chart_rect = None
     max_area = 0
-    text_blocks = []
 
-    # 1. Identify Regions
+    # 1. Identify Chart Region (largest contour)
     for cnt in contours:
         x, y, w, h = cv2.boundingRect(cnt)
         area = w * h
@@ -69,13 +76,9 @@ def process_image(img_path):
         if area < 500:
             continue  # Noise
 
-        # Largest block is likely the chart
         if area > max_area and area > img_area * 0.15:
             max_area = area
             chart_rect = (x, y, w, h)
-        else:
-            # Everything else is potentially text
-            text_blocks.append((x, y, w, h))
 
     # 2. Save Chart
     if chart_rect:
@@ -93,20 +96,26 @@ def process_image(img_path):
         # Fallback: Use original image if no clear chart found
         cv2.imwrite(str(chart_output_path), img)
 
-    # 3. Extract Text (OCR)
+    # 3. Extract Text (OCR) -- RapidOCR handles text detection internally
     full_text = []
-    # Sort text blocks top-to-bottom
-    text_blocks.sort(key=lambda b: b[1])
+    try:
+        ocr_img = img.copy()
+        if chart_rect:
+            cx, cy, cw, ch = chart_rect
+            ocr_img[cy : cy + ch, cx : cx + cw] = 255  # White-out chart area
 
-    for x, y, w, h in text_blocks:
-        roi = gray[y : y + h, x : x + w]
-        try:
-            text = pytesseract.image_to_string(roi, lang="eng", config="--psm 6")
-            clean = text.strip()
-            if len(clean) > 3:
-                full_text.append(clean)
-        except:
-            continue
+        ocr = get_ocr_engine()
+        result, _ = ocr(ocr_img)
+
+        if result:
+            lines = sorted(result, key=lambda r: (r[0][0][1], r[0][0][0]))
+            for line in lines:
+                text = line[1]
+                confidence = float(line[2])
+                if confidence >= OCR_CONFIDENCE_THRESHOLD and len(text.strip()) > 1:
+                    full_text.append(text.strip())
+    except Exception:
+        pass  # Graceful degradation: no text for this page
 
     final_text = "\n".join(full_text)
     with open(text_output_path, "w", encoding="utf-8") as f:
