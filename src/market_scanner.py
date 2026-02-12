@@ -1401,13 +1401,17 @@ def scan_market(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECOND
         print("No target coins available; scan skipped.")
         return
 
+    scan_start = datetime.now()
     print(
-        f"\n开始扫描 {len(target_coins)} 个目标币种 (Starting Scan)... "
+        f"\n[{scan_start:%Y-%m-%d %H:%M:%S}] "
+        f"开始扫描 {len(target_coins)} 个目标币种 (Starting Scan)... "
         f"profile={profile}, symbol_timeout={per_symbol_timeout}s"
     )
 
     for i, symbol in enumerate(target_coins):
-        print(f"[{i + 1}/{len(target_coins)}] 正在分析 {symbol}...")
+        print(
+            f"[{datetime.now():%H:%M:%S}] [{i + 1}/{len(target_coins)}] 正在分析 {symbol}..."
+        )
         started_at = time.monotonic()
 
         try:
@@ -1437,31 +1441,36 @@ def scan_market(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECOND
             _check_symbol_timeout(symbol, started_at, per_symbol_timeout, "build_plan")
 
             if plan is None:
-                print("  -> 评分不足或无方向，跳过")
+                print(f"  -> [{datetime.now():%H:%M:%S}] 评分不足或无方向，跳过")
                 continue
 
             passed, failures = _passes_filter_profile(plan, context, profile)
             if not passed:
-                print(f"  -> {profile}过滤未通过: {', '.join(failures)}")
+                print(
+                    f"  -> [{datetime.now():%H:%M:%S}] {profile}过滤未通过: {', '.join(failures)}"
+                )
                 continue
 
             # Save to DB
             if not db.has_recent_plan(symbol, hours=24):
                 plan_id = db.save_trading_plan(plan.to_dict())
                 print(
-                    f"  -> 交易计划已保存 (ID: {plan_id}, "
+                    f"  -> [{datetime.now():%H:%M:%S}] 交易计划已保存 (ID: {plan_id}, "
                     f"Score: {plan.score}, Prob: {plan.probability})"
                 )
 
             candidates.append(_plan_to_candidate(plan, chart_path, context))
 
         except TimeoutError as e:
-            print(f"  -> 超时跳过: {e}")
+            print(f"  -> [{datetime.now():%H:%M:%S}] 超时跳过: {e}")
         except Exception as e:
-            print(f"分析失败 {symbol}: {e}")
+            print(f"[{datetime.now():%H:%M:%S}] 分析失败 {symbol}: {e}")
 
     # Output Results
-    print("\n" + "=" * 50)
+    scan_end = datetime.now()
+    elapsed = (scan_end - scan_start).total_seconds()
+    print(f"\n[{scan_end:%Y-%m-%d %H:%M:%S}] 扫描完成，耗时 {elapsed:.1f}s")
+    print("=" * 50)
     print("扫描结果 (SCAN RESULTS)")
     print("=" * 50)
 
