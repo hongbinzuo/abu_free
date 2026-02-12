@@ -406,6 +406,14 @@ def build_execution_plan(direction, patterns, structure, levels, df):
     # --- Stop loss (structure-based) ---
     stop_loss, stop_reason = _calc_stop_loss(direction, levels, df, atr)
 
+    # Sanity check: stop must be on correct side of entry
+    if direction == "long" and stop_loss >= entry_price:
+        stop_loss = entry_price - atr * 1.0
+        stop_reason = "ATR回退 (结构止损无效)"
+    elif direction == "short" and stop_loss <= entry_price:
+        stop_loss = entry_price + atr * 1.0
+        stop_reason = "ATR回退 (结构止损无效)"
+
     # --- Targets ---
     pattern = patterns[0] if patterns else "default"
     target_2, target_reason = calculate_measured_move(pattern, levels, price, direction)
@@ -473,7 +481,9 @@ def _calc_stop_loss(direction, levels, df, atr):
                 candidates.append((nearest_res, "最近阻力位上方"))
         candidates.append((signal_bar_high, "信号K线高点上方"))
 
-        best = min(candidates, key=lambda x: x[0])
+        # For short: stop must be ABOVE entry, pick the highest candidate
+        # that still represents a tight, structure-based stop
+        best = max(candidates, key=lambda x: x[0])
         stop = best[0] + atr * 0.1
         return round(stop, 8), best[1]
 
