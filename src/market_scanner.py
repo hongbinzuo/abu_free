@@ -53,9 +53,9 @@ FILTER_PROFILES = {
         "min_matches": 0,
     },
     "strict": {
-        "min_score": max(MIN_PLAN_SCORE, 0.55),
-        "min_probability": 0.55,
-        "min_rr": 1.5,
+        "min_score": max(MIN_PLAN_SCORE, 0.40),
+        "min_probability": 0.45,
+        "min_rr": 1.2,
         "min_rules": 0,
         "min_matches": 0,
     },
@@ -88,6 +88,12 @@ exchange = ccxt.gateio(
         "options": {"defaultType": "swap"},
     }
 )
+
+
+def _fmt_price(value):
+    """Format price without scientific notation, trimming trailing zeros."""
+    s = f"{value:.10f}"
+    return s.rstrip("0").rstrip(".")
 
 
 def _call_exchange_with_retry(label, fn, *args, retries=EXCHANGE_MAX_RETRIES, **kwargs):
@@ -1278,9 +1284,9 @@ def _plan_to_candidate(plan, chart_path, context):
     setup = {
         "direction": ex.direction,
         "strategy": f"{plan.structure.cycle} ({plan.structure.cycle_position})",
-        "entry": f"{ex.entry_type} @ {ex.entry_price}",
-        "stop_loss": f"{ex.stop_loss} ({ex.stop_reason})",
-        "target": f"T1: {ex.target_1} | T2: {ex.target_2} ({ex.target_reason})",
+        "entry": f"{ex.entry_type} @ {_fmt_price(ex.entry_price)}",
+        "stop_loss": f"{_fmt_price(ex.stop_loss)} ({ex.stop_reason})",
+        "target": f"T1: {_fmt_price(ex.target_1)} | T2: {_fmt_price(ex.target_2)} ({ex.target_reason})",
         "max_loss_usd": plan.risk.max_loss_usd,
         "analysis_notes": plan.analysis_summary,
         "similar_charts": [],
@@ -1532,9 +1538,13 @@ def scan_market(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECOND
             p = c["plan"]
             ex = p.execution
             print(f"\n交易对: {c['symbol']}")
-            print(f"方向: {ex.direction} | 入场: {ex.entry_type} @ {ex.entry_price}")
-            print(f"止损: {ex.stop_loss} ({ex.stop_reason})")
-            print(f"目标: T1={ex.target_1} T2={ex.target_2} | R:R={ex.risk_reward_2}")
+            print(
+                f"方向: {ex.direction} | 入场: {ex.entry_type} @ {_fmt_price(ex.entry_price)}"
+            )
+            print(f"止损: {_fmt_price(ex.stop_loss)} ({ex.stop_reason})")
+            print(
+                f"目标: T1={_fmt_price(ex.target_1)} T2={_fmt_price(ex.target_2)} | R:R={ex.risk_reward_2}"
+            )
             print(f"评分: {p.score} | 概率: {p.probability}")
             print(
                 f"仓位: ${p.risk.position_size_usd:.0f} | 最大亏损: ${p.risk.max_loss_usd:.0f}"
