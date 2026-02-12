@@ -221,6 +221,60 @@ def get_target_coins(rank_ranges):
     return target_coins
 
 
+def get_all_perp_coins():
+    """Fetch all USDT perpetual swap pairs from Gate.io, sorted by volume."""
+    print("Loading Gate.io futures markets...")
+    try:
+        _call_exchange_with_retry("load_markets", exchange.load_markets)
+    except Exception as e:
+        print(f"Failed to load markets: {e}")
+        return []
+
+    swap_symbols = [
+        s
+        for s in exchange.symbols
+        if s.endswith("/USDT:USDT") and exchange.markets[s].get("swap")
+    ]
+    print(f"Found {len(swap_symbols)} USDT swap pairs. Fetching tickers in batches...")
+
+    all_tickers = {}
+    batch_size = 100
+    for i in range(0, len(swap_symbols), batch_size):
+        batch = swap_symbols[i : i + batch_size]
+        try:
+            tickers = _call_exchange_with_retry(
+                f"fetch_tickers batch {i}-{i + len(batch)}",
+                exchange.fetch_tickers,
+                batch,
+            )
+            all_tickers.update(tickers)
+        except Exception as e:
+            print(f"  Batch {i}-{i + len(batch)} failed: {e}")
+
+    sorted_pairs = sorted(
+        all_tickers.items(),
+        key=lambda x: x[1].get("quoteVolume", 0) or 0,
+        reverse=True,
+    )
+
+    ranked_symbols = []
+    for symbol, _ in sorted_pairs:
+        base_currency = symbol.split("/")[0]
+        if base_currency in STABLECOINS:
+            continue
+        if (
+            base_currency.endswith("3S")
+            or base_currency.endswith("3L")
+            or base_currency.endswith("5S")
+            or base_currency.endswith("5L")
+        ):
+            continue
+        ranked_symbols.append(symbol)
+
+    print(f"Total perp pairs to scan: {len(ranked_symbols)}")
+    return ranked_symbols
+
+
 def _timeframe_to_timedelta(timeframe):
     """Convert CCXT timeframe strings (e.g., 1h/1d) to timedeltas."""
     m = re.match(r"^(\d+)([mhdw])$", timeframe)
@@ -1393,8 +1447,7 @@ def scan_market(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECOND
         print(f"Unknown profile '{profile}', falling back to 'balanced'.")
         profile = "balanced"
 
-    ranges = [(0, 20), (100, 120), (300, 320), (600, 620)]
-    target_coins = get_target_coins(ranges)
+    target_coins = get_all_perp_coins()
     candidates = []
 
     if not target_coins:
