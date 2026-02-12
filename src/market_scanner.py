@@ -1393,7 +1393,7 @@ def scan_market(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECOND
         print(f"Unknown profile '{profile}', falling back to 'balanced'.")
         profile = "balanced"
 
-    ranges = [(0, 10), (100, 110), (300, 310), (600, 610), (1200, 1210), (2000, 2010)]
+    ranges = [(0, 20), (100, 120), (300, 320), (600, 620)]
     target_coins = get_target_coins(ranges)
     candidates = []
 
