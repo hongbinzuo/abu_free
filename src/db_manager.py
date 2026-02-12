@@ -56,8 +56,40 @@ class DBManager:
             )
         """)
 
-        # Drop legacy sequence if it exists
+        # Extend trading_plans with new columns (safe migration)
+        self._migrate_trading_plans()
+
+        # Clean up any leftover sequences from prior versions
         self.conn.execute("DROP SEQUENCE IF EXISTS plan_id_seq")
+        self.conn.execute("DROP SEQUENCE IF EXISTS trading_plans_id_seq")
+
+    def _migrate_trading_plans(self):
+        """Add new columns to trading_plans if they don't exist."""
+        existing = {
+            row[0]
+            for row in self.conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'trading_plans'"
+            ).fetchall()
+        }
+        new_cols = {
+            "market_cycle": "VARCHAR",
+            "htf_trend": "VARCHAR",
+            "cycle_position": "VARCHAR",
+            "entry_type": "VARCHAR",
+            "target_2": "VARCHAR",
+            "risk_reward": "DOUBLE",
+            "score": "DOUBLE",
+            "probability": "DOUBLE",
+            "invalidation_price": "DOUBLE",
+            "invalidation_reason": "VARCHAR",
+            "time_stop_bars": "INTEGER",
+            "position_size_usd": "DOUBLE",
+            "max_loss_usd": "DOUBLE",
+        }
+        for col, dtype in new_cols.items():
+            if col not in existing:
+                self.conn.execute(f"ALTER TABLE trading_plans ADD COLUMN {col} {dtype}")
 
     def close(self):
         """Close the persistent connection."""
@@ -98,33 +130,80 @@ class DBManager:
         return df
 
     def save_trading_plan(self, plan_data):
-        """Save a generated trading plan."""
+        """Save a generated trading plan. Accepts dict or TradingPlan.to_dict()."""
         next_id = self.conn.execute(
             "SELECT COALESCE(MAX(id), 0) + 1 FROM trading_plans"
         ).fetchone()[0]
 
-        query = """
-            INSERT INTO trading_plans (
-                id, symbol, created_at, pattern, direction,
-                entry_price, stop_loss, target_price, strategy, atr
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """
-
-        self.conn.execute(
-            query,
-            [
-                next_id,
-                plan_data["symbol"],
-                datetime.now(),
-                plan_data["pattern"],
-                plan_data["direction"],
-                plan_data["entry"],
-                plan_data["stop_loss"],
-                plan_data["target"],
-                plan_data["strategy"],
-                float(plan_data["atr"]),
-            ],
-        )
+        # Support both old dict format and new TradingPlan format
+        if "execution" in plan_data:
+            # New TradingPlan format
+            ex = plan_data["execution"]
+            risk = plan_data["risk"]
+            inv = plan_data["invalidation"]
+            struct = plan_data["structure"]
+            query = """
+                INSERT INTO trading_plans (
+                    id, symbol, created_at, pattern, direction,
+                    entry_price, stop_loss, target_price, strategy, atr,
+                    market_cycle, htf_trend, cycle_position, entry_type,
+                    target_2, risk_reward, score, probability,
+                    invalidation_price, invalidation_reason, time_stop_bars,
+                    position_size_usd, max_loss_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+            self.conn.execute(
+                query,
+                [
+                    next_id,
+                    plan_data["symbol"],
+                    datetime.now(),
+                    plan_data.get("analysis_summary", ""),
+                    ex["direction"],
+                    str(ex["entry_price"]),
+                    str(ex["stop_loss"]),
+                    str(ex["target_1"]),
+                    ex.get("stop_reason", ""),
+                    None,  # ATR is not computed in the structured planner
+                    struct["cycle"],
+                    struct["htf_trend"],
+                    struct["cycle_position"],
+                    ex["entry_type"],
+                    str(ex["target_2"]),
+                    ex["risk_reward_2"],
+                    plan_data["score"],
+                    plan_data["probability"],
+                    inv["price_level"],
+                    inv["reason"],
+                    inv["time_stop_bars"],
+                    risk["position_size_usd"],
+                    risk["max_loss_usd"],
+                ],
+            )
+        else:
+            # Legacy dict format
+            query = """
+                INSERT INTO trading_plans (
+                    id, symbol, created_at, pattern, direction,
+                    entry_price, stop_loss, target_price, strategy, atr
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+            self.conn.execute(
+                query,
+                [
+                    next_id,
+                    plan_data["symbol"],
+                    datetime.now(),
+                    plan_data["pattern"],
+                    plan_data["direction"],
+                    plan_data["entry"],
+                    plan_data["stop_loss"],
+                    plan_data["target"],
+                    plan_data["strategy"],
+                    float(plan_data["atr"]),
+                ],
+            )
 
         return next_id
 

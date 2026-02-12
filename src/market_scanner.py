@@ -1,3 +1,5 @@
+import importlib
+import re
 import sys
 import textwrap
 import time
@@ -19,8 +21,16 @@ import pandas as pd
 from PIL import Image, ImageDraw, ImageFont
 
 import signal_engine
-from config import CHARTS_SCAN_DIR, FONT_PATH
+from config import (
+    CHARTS_SCAN_DIR,
+    DB_CLEAN_DIR,
+    DUCKDB_PATH,
+    FONT_PATH,
+    KNOWLEDGE_DB_DIR,
+    MIN_PLAN_SCORE,
+)
 from db_manager import DBManager
+from trading_plan import generate_plan
 
 # Configuration
 CHART_DIR = CHARTS_SCAN_DIR
@@ -29,6 +39,27 @@ LIMIT = 100
 REPORT_PATH = Path("scan_report.pdf")
 HTML_REPORT_PATH = Path("scan_report.html")
 TXT_REPORT_PATH = Path("scan_report.txt")
+
+EXCHANGE_MAX_RETRIES = int(os.getenv("EXCHANGE_MAX_RETRIES", "3"))
+EXCHANGE_BACKOFF_SECONDS = float(os.getenv("EXCHANGE_BACKOFF_SECONDS", "1.5"))
+PER_SYMBOL_TIMEOUT_SECONDS = int(os.getenv("PER_SYMBOL_TIMEOUT_SECONDS", "120"))
+
+FILTER_PROFILES = {
+    "balanced": {
+        "min_score": MIN_PLAN_SCORE,
+        "min_probability": 0.0,
+        "min_rr": 0.0,
+        "min_rules": 0,
+        "min_matches": 0,
+    },
+    "strict": {
+        "min_score": max(MIN_PLAN_SCORE, 0.55),
+        "min_probability": 0.55,
+        "min_rr": 1.5,
+        "min_rules": 0,
+        "min_matches": 0,
+    },
+}
 
 STABLECOINS = [
     "USDT",
@@ -59,13 +90,76 @@ exchange = ccxt.gateio(
 )
 
 
+def _call_exchange_with_retry(label, fn, *args, retries=EXCHANGE_MAX_RETRIES, **kwargs):
+    """Call exchange API with exponential backoff retries."""
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            last_error = exc
+            if attempt >= retries:
+                break
+            wait_s = EXCHANGE_BACKOFF_SECONDS * (2 ** (attempt - 1))
+            print(
+                f"  {label} failed (attempt {attempt}/{retries}): {exc}. "
+                f"Retrying in {wait_s:.1f}s..."
+            )
+            time.sleep(wait_s)
+
+    raise RuntimeError(f"{label} failed after {retries} attempts: {last_error}")
+
+
+def _check_symbol_timeout(symbol, started_at, timeout_seconds, stage):
+    """Soft timeout guard for per-symbol processing budget."""
+    elapsed = time.monotonic() - started_at
+    if elapsed > timeout_seconds:
+        raise TimeoutError(
+            f"{symbol} exceeded {timeout_seconds}s at stage '{stage}' "
+            f"(elapsed={elapsed:.1f}s)"
+        )
+    if elapsed > timeout_seconds * 0.8:
+        print(
+            f"  ⚠ {symbol} using {elapsed:.0f}/{timeout_seconds}s "
+            f"budget at stage '{stage}'"
+        )
+
+
+def _passes_filter_profile(plan, context, profile_name):
+    """Apply profile-based quality filters for plan output volume/quality."""
+    profile = FILTER_PROFILES.get(profile_name, FILTER_PROFILES["balanced"])
+    rules_count = len(context.get("rules", [])) if context else 0
+    matches_count = len(context.get("matches", [])) if context else 0
+
+    checks = [
+        (plan.score >= profile["min_score"], f"score<{profile['min_score']:.2f}"),
+        (
+            plan.probability >= profile["min_probability"],
+            f"prob<{profile['min_probability']:.2f}",
+        ),
+        (
+            plan.execution.risk_reward_2 >= profile["min_rr"],
+            f"R:R<{profile['min_rr']:.2f}",
+        ),
+        (rules_count >= profile["min_rules"], f"rules<{profile['min_rules']}"),
+        (matches_count >= profile["min_matches"], f"matches<{profile['min_matches']}"),
+    ]
+
+    failures = [msg for ok, msg in checks if not ok]
+    return (len(failures) == 0), failures
+
+
 def get_target_coins(rank_ranges):
     """
     Fetch coins based on specific rank ranges (e.g., 0-10, 100-110).
     Rank is determined by quote volume on Gate.io futures, excluding stablecoins.
     """
     print("Loading Gate.io futures markets...")
-    exchange.load_markets()
+    try:
+        _call_exchange_with_retry("load_markets", exchange.load_markets)
+    except Exception as e:
+        print(f"Failed to load markets: {e}")
+        return []
 
     # Get all USDT-margined perpetual swap symbols
     swap_symbols = [
@@ -81,7 +175,11 @@ def get_target_coins(rank_ranges):
     for i in range(0, len(swap_symbols), batch_size):
         batch = swap_symbols[i : i + batch_size]
         try:
-            tickers = exchange.fetch_tickers(batch)
+            tickers = _call_exchange_with_retry(
+                f"fetch_tickers batch {i}-{i + len(batch)}",
+                exchange.fetch_tickers,
+                batch,
+            )
             all_tickers.update(tickers)
         except Exception as e:
             print(f"  Batch {i}-{i + len(batch)} failed: {e}")
@@ -123,26 +221,51 @@ def get_target_coins(rank_ranges):
     return target_coins
 
 
-def get_candle_data(symbol, timeframe):
-    # Check cache first (valid for 5 minutes)
-    five_mins_ago = datetime.now() - timedelta(minutes=5)
+def _timeframe_to_timedelta(timeframe):
+    """Convert CCXT timeframe strings (e.g., 1h/1d) to timedeltas."""
+    m = re.match(r"^(\d+)([mhdw])$", timeframe)
+    if not m:
+        return timedelta(hours=2)
 
-    # Check DB
-    df = db.get_candles(symbol, timeframe, limit=LIMIT)
+    n = int(m.group(1))
+    unit = m.group(2)
+    if unit == "m":
+        return timedelta(minutes=n)
+    if unit == "h":
+        return timedelta(hours=n)
+    if unit == "d":
+        return timedelta(days=n)
+    if unit == "w":
+        return timedelta(weeks=n)
+    return timedelta(hours=2)
+
+
+def _freshness_window(timeframe):
+    """Allow a small grace window beyond candle duration before refetching."""
+    base = _timeframe_to_timedelta(timeframe)
+    buffered = timedelta(seconds=base.total_seconds() * 1.2)
+    return max(buffered, timedelta(minutes=5))
+
+
+def get_candle_data(symbol, timeframe, limit=LIMIT):
+    # Check DB cache first
+    df = db.get_candles(symbol, timeframe, limit=limit)
 
     if not df.empty:
-        # Check freshness (naive check: last candle timestamp close to now?)
-        # Or check 'fetched_at' if we stored it.
-        # Since get_candles returns OHLCV, we might need to check the max timestamp
-        last_ts = df.index.max()
-        # If data is recent enough (e.g. within 1 hour for 1h timeframe)
-        if last_ts > datetime.now() - timedelta(hours=2):
+        last_ts = pd.Timestamp(df.index.max()).to_pydatetime().replace(tzinfo=None)
+        if last_ts > datetime.now() - _freshness_window(timeframe):
             return df
 
     # Fetch from API
-    print(f"Fetching fresh data for {symbol}...")
+    print(f"Fetching fresh data for {symbol} ({timeframe})...")
     try:
-        ohlcv = exchange.fetch_ohlcv(symbol, timeframe, limit=LIMIT)
+        ohlcv = _call_exchange_with_retry(
+            f"fetch_ohlcv {symbol} {timeframe}",
+            exchange.fetch_ohlcv,
+            symbol,
+            timeframe,
+            limit=limit,
+        )
 
         df = pd.DataFrame(
             ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"]
@@ -155,8 +278,17 @@ def get_candle_data(symbol, timeframe):
 
         return df
     except Exception as e:
-        print(f"Error fetching {symbol}: {e}")
+        print(f"Error fetching {symbol} ({timeframe}): {e}")
         return None
+
+
+HTF_TIMEFRAME = "1d"
+HTF_LIMIT = 200
+
+
+def get_htf_candles(symbol):
+    """Fetch higher timeframe (daily) candles for structure analysis."""
+    return get_candle_data(symbol, HTF_TIMEFRAME, limit=HTF_LIMIT)
 
 
 def calculate_indicators(df):
@@ -173,99 +305,6 @@ def calculate_indicators(df):
     swing_low = df["low"].rolling(20).min().iloc[-1]
 
     return atr, swing_high, swing_low
-
-
-def generate_trade_setup(
-    symbol, price, patterns, atr, swing_high, swing_low, context=None
-):
-    setup = {}
-
-    # Default: Range/Breakout
-    direction = "中性 (Neutral)"
-    strategy = "区间震荡 / 突破 (Range/Breakout)"
-
-    if "wedge" in patterns:
-        strategy = "楔形突破 (Wedge Breakout)"
-        mid_point = (swing_high + swing_low) / 2
-        if price < mid_point:
-            direction = "看涨 (Bullish) - 潜在下降楔形"
-        else:
-            direction = "看跌 (Bearish) - 潜在上升楔形"
-
-    elif "double bottom" in patterns:
-        direction = "看涨 (Bullish)"
-        strategy = "双底反转 (Double Bottom Reversal)"
-
-    elif "double top" in patterns:
-        direction = "看跌 (Bearish)"
-        strategy = "双顶反转 (Double Top Reversal)"
-
-    elif "trend" in patterns:
-        if price > swing_low:
-            direction = "跟随趋势 (Trend Following)"
-
-    setup["direction"] = direction
-    setup["strategy"] = strategy
-
-    # Levels
-    if "Bullish" in direction or direction == "中性 (Neutral)":
-        setup["entry"] = f"突破 {swing_high:.4f} 或 回踩 {swing_low:.4f}"
-        setup["stop_loss"] = f"{price - 2 * atr:.4f} (2xATR)"
-        setup["target"] = f"{price + 3 * atr:.4f} (3xATR)"
-    else:
-        setup["entry"] = f"跌破 {swing_low:.4f} 或 反弹 {swing_high:.4f}"
-        setup["stop_loss"] = f"{price + 2 * atr:.4f} (2xATR)"
-        setup["target"] = f"{price - 3 * atr:.4f} (3xATR)"
-
-    setup["atr"] = f"{atr:.4f}"
-
-    # Build detailed analysis from knowledge base context
-    setup["similar_charts"] = []
-    setup["trading_rules"] = []
-    setup["analysis_notes"] = ""
-
-    if context:
-        # Extract similar chart descriptions
-        for m in context.get("matches", []):
-            notes_path = m.get("notes_path", "")
-            notes_text = ""
-            if notes_path:
-                try:
-                    with open(notes_path, "r", encoding="utf-8") as f:
-                        notes_text = f.read().strip()
-                except Exception:
-                    pass
-            setup["similar_charts"].append(
-                {
-                    "preview": m.get("preview_text", "")[:200],
-                    "notes": notes_text[:500],
-                    "chart_path": m.get("chart_path", ""),
-                }
-            )
-
-        # Extract trading rules with source
-        for r in context.get("rules", []):
-            setup["trading_rules"].append(
-                {
-                    "text": r.get("text", "")[:500],
-                    "source": r.get("source", ""),
-                    "page": r.get("page", ""),
-                }
-            )
-
-        # Build analysis summary
-        analysis_parts = []
-        if patterns:
-            analysis_parts.append(f"检测形态: {', '.join(patterns)}")
-        if setup["similar_charts"]:
-            analysis_parts.append(
-                f"匹配到 {len(setup['similar_charts'])} 个历史相似图表"
-            )
-        if setup["trading_rules"]:
-            analysis_parts.append(f"关联 {len(setup['trading_rules'])} 条交易规则")
-        setup["analysis_notes"] = " | ".join(analysis_parts)
-
-    return setup
 
 
 def generate_chart(df, symbol):
@@ -360,7 +399,7 @@ def generate_pdf_report(candidates, output_path="scan_report.pdf"):
             y += 45
             draw.text(
                 (margin_x, y),
-                f"当前价格: {c['price']} | ATR: {setup['atr']} | {setup.get('analysis_notes', '')}",
+                f"当前价格: {c['price']} | {_risk_header_text(setup)} | {setup.get('analysis_notes', '')}",
                 fill="#333333",
                 font=font_small,
             )
@@ -372,7 +411,7 @@ def generate_pdf_report(candidates, output_path="scan_report.pdf"):
             y += chart_h + 20
 
             # 3. Trading Plan Box
-            plan_bg_h = 180
+            plan_bg_h = 290
             draw.rectangle(
                 [(margin_x, y), (page_width - margin_x, y + plan_bg_h)],
                 fill="#f5f5f5",
@@ -412,6 +451,36 @@ def generate_pdf_report(candidates, output_path="scan_report.pdf"):
             draw.text(
                 (tx, ty), f"止盈目标: {setup['target']}", fill="#1565c0", font=font_text
             )
+            ty += 22
+            # New fields
+            score_val = setup.get("score", "")
+            prob_val = setup.get("probability", "")
+            rr_val = setup.get("risk_reward", "")
+            if score_val or prob_val:
+                draw.text(
+                    (tx, ty),
+                    f"评分: {score_val} | 概率: {prob_val} | R:R: {rr_val}",
+                    fill="#6a1b9a",
+                    font=font_text,
+                )
+                ty += 22
+            pos_size = setup.get("position_size", "")
+            if pos_size:
+                draw.text(
+                    (tx, ty),
+                    f"建议仓位: ${pos_size:.0f}",
+                    fill="black",
+                    font=font_text,
+                )
+                ty += 22
+            inv = setup.get("invalidation", "")
+            if inv:
+                draw.text(
+                    (tx, ty),
+                    f"失效条件: {inv}",
+                    fill="#c62828",
+                    font=font_text,
+                )
             y += plan_bg_h + 20
 
             # 4. Similar Historical Charts
@@ -524,6 +593,22 @@ def _format_price(price):
         return f"{price:.8f}"
 
 
+def _risk_header_text(setup):
+    """Format the risk field shown in report headers."""
+    max_loss = setup.get("max_loss_usd")
+    if max_loss not in (None, ""):
+        try:
+            return f"MaxLoss: ${float(max_loss):.2f}"
+        except (TypeError, ValueError):
+            return f"MaxLoss: {max_loss}"
+
+    atr = setup.get("atr")
+    if atr not in (None, ""):
+        return f"ATR: {atr}"
+
+    return "Risk: N/A"
+
+
 def _compute_coin_metrics(df):
     """Compute technical metrics from a candle DataFrame."""
     close = df["close"]
@@ -597,44 +682,23 @@ def generate_report_from_db(output_path=REPORT_PATH):
             continue
 
         try:
-            atr, swing_high, swing_low = calculate_indicators(df)
-            price = df["close"].iloc[-1]
+            # Fetch HTF candles from DB
+            htf_df = report_db.get_candles(sym, HTF_TIMEFRAME, limit=HTF_LIMIT)
+            if htf_df.empty:
+                htf_df = None
 
-            # Determine direction from EMA trend
-            ema20 = df["close"].ewm(span=20).mean()
-            ema_now = ema20.iloc[-1]
-            ema_prev = ema20.iloc[-5]
-            patterns = []
-            if price > ema_now and ema_now > ema_prev:
-                patterns.append("trend")
-            elif price < ema_now and ema_now < ema_prev:
-                patterns.append("trend")
+            # Generate structured plan (no signal_engine context in DB-only mode)
+            plan = generate_plan(sym, TIMEFRAME, df, htf_df)
 
-            setup = generate_trade_setup(
-                sym,
-                price,
-                patterns,
-                atr,
-                swing_high,
-                swing_low,
-            )
-
-            # Only include coins with a directional signal
-            if "Neutral" in setup["direction"]:
-                print(f"  [{i + 1}/{len(symbols)}] {sym} -> Neutral, skipped")
+            if plan is None:
+                print(f"  [{i + 1}/{len(symbols)}] {sym} -> 评分不足，跳过")
                 continue
 
-            candidates.append(
-                {
-                    "symbol": sym,
-                    "price": price,
-                    "patterns": patterns,
-                    "context": {"rules": []},
-                    "chart_path": str(chart_path),
-                    "setup": setup,
-                }
+            candidates.append(_plan_to_candidate(plan, str(chart_path), None))
+            print(
+                f"  [{i + 1}/{len(symbols)}] {sym} -> {plan.execution.direction} "
+                f"(score: {plan.score})"
             )
-            print(f"  [{i + 1}/{len(symbols)}] {sym} -> {setup['direction']}")
         except Exception as e:
             print(f"  Error for {sym}: {e}")
 
@@ -994,7 +1058,7 @@ def _build_html_cards(html_parts, candidates):
 
         html_parts.append(f"""<div class="coin-card">
 <div class="coin-title">{c["symbol"]}
-<div class="coin-subtitle">Price: {c["price"]} | ATR: {setup["atr"]} | {setup.get("analysis_notes", "")}</div>
+<div class="coin-subtitle">Price: {c["price"]} | {_risk_header_text(setup)} | {setup.get("analysis_notes", "")}</div>
 </div>
 <div class="coin-body">
 <img class="chart-img" src="{chart_rel}" alt="{c["symbol"]} chart">
@@ -1011,6 +1075,20 @@ def _build_html_cards(html_parts, candidates):
 
 def _build_html_plan(html_parts, setup):
     """Build the trading plan HTML box."""
+    score_val = setup.get("score", "")
+    prob_val = setup.get("probability", "")
+    rr_val = setup.get("risk_reward", "")
+    pos_size = setup.get("position_size", "")
+    inv = setup.get("invalidation", "")
+
+    extra_rows = ""
+    if score_val or prob_val:
+        extra_rows += f'<div class="plan-row" style="color:#6a1b9a">评分: {score_val} | 概率: {prob_val} | R:R: {rr_val}</div>\n'
+    if pos_size:
+        extra_rows += f'<div class="plan-row">建议仓位: ${pos_size:.0f}</div>\n'
+    if inv:
+        extra_rows += f'<div class="plan-row stop">失效条件: {inv}</div>\n'
+
     html_parts.append(f"""<div class="plan-box">
 <h3>=== 交易计划 (Trading Plan) ===</h3>
 <div class="plan-row">策略方向: {setup["direction"]}</div>
@@ -1018,7 +1096,7 @@ def _build_html_plan(html_parts, setup):
 <div class="plan-row entry">建议入场: {setup["entry"]}</div>
 <div class="plan-row stop">止损参考: {setup["stop_loss"]}</div>
 <div class="plan-row target">止盈目标: {setup["target"]}</div>
-</div>""")
+{extra_rows}</div>""")
 
 
 def _build_html_similar_charts(html_parts, setup):
@@ -1078,7 +1156,7 @@ def generate_txt_report(candidates, output_path=TXT_REPORT_PATH):
         setup = c["setup"]
         lines.append("")
         lines.append(f"[{i + 1}/{len(candidates)}] {c['symbol']}")
-        lines.append(f"  Price: {c['price']}  |  ATR: {setup['atr']}")
+        lines.append(f"  Price: {c['price']}  |  {_risk_header_text(setup)}")
         lines.append(f"  {setup.get('analysis_notes', '')}")
         lines.append("-" * 50)
         _build_txt_plan(lines, setup)
@@ -1098,6 +1176,17 @@ def _build_txt_plan(lines, setup):
     lines.append(f"    Entry:     {setup['entry']}")
     lines.append(f"    Stop Loss: {setup['stop_loss']}")
     lines.append(f"    Target:    {setup['target']}")
+    score_val = setup.get("score", "")
+    prob_val = setup.get("probability", "")
+    rr_val = setup.get("risk_reward", "")
+    if score_val or prob_val:
+        lines.append(f"    Score: {score_val} | Prob: {prob_val} | R:R: {rr_val}")
+    pos_size = setup.get("position_size", "")
+    if pos_size:
+        lines.append(f"    Position:  ${pos_size:.0f}")
+    inv = setup.get("invalidation", "")
+    if inv:
+        lines.append(f"    Invalid:   {inv}")
 
 
 def _build_txt_similar(lines, setup):
@@ -1129,68 +1218,245 @@ def _build_txt_rules(lines, setup):
             lines.append(f"      {line}")
 
 
-def scan_market():
-    # Define the requested rank ranges
-    # Top 10, 100-110, 300-310, 600-610, 1200-1210, 2000-2010
+def _plan_to_candidate(plan, chart_path, context):
+    """Convert a TradingPlan to the candidate dict format used by report generators."""
+    ex = plan.execution
+    setup = {
+        "direction": ex.direction,
+        "strategy": f"{plan.structure.cycle} ({plan.structure.cycle_position})",
+        "entry": f"{ex.entry_type} @ {ex.entry_price}",
+        "stop_loss": f"{ex.stop_loss} ({ex.stop_reason})",
+        "target": f"T1: {ex.target_1} | T2: {ex.target_2} ({ex.target_reason})",
+        "max_loss_usd": plan.risk.max_loss_usd,
+        "analysis_notes": plan.analysis_summary,
+        "similar_charts": [],
+        "trading_rules": [],
+        "score": plan.score,
+        "probability": plan.probability,
+        "risk_reward": ex.risk_reward_2,
+        "position_size": plan.risk.position_size_usd,
+        "invalidation": plan.invalidation.reason,
+    }
+
+    # Populate similar charts from context
+    for m in plan.visual_matches:
+        notes_text = ""
+        notes_path = m.get("notes_path", "")
+        if notes_path:
+            try:
+                with open(notes_path, "r", encoding="utf-8") as f:
+                    notes_text = f.read().strip()
+            except Exception:
+                pass
+        setup["similar_charts"].append(
+            {
+                "preview": m.get("preview_text", "")[:200],
+                "notes": notes_text[:500],
+                "chart_path": m.get("chart_path", ""),
+            }
+        )
+
+    # Populate trading rules from context
+    for r in plan.knowledge_rules:
+        setup["trading_rules"].append(
+            {
+                "text": r.get("text", "")[:500],
+                "source": r.get("source", ""),
+                "page": r.get("page", ""),
+            }
+        )
+
+    return {
+        "symbol": plan.symbol,
+        "price": plan.execution.entry_price,
+        "patterns": [p for p in (context.get("patterns", []) if context else [])],
+        "context": context,
+        "chart_path": chart_path,
+        "setup": setup,
+        "plan": plan,
+    }
+
+
+def _check_dependency(module_name):
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec(module_name)
+        if spec is None:
+            return False, "not installed"
+        return True, "ok"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def run_healthcheck():
+    """Run readiness checks for dependencies, indexes, DB, and exchange."""
+    print("=== Abu Scanner Healthcheck ===")
+    checks = []
+
+    print("\n[1/4] Python dependencies")
+    deps = [
+        "ccxt",
+        "duckdb",
+        "faiss",
+        "mplfinance",
+        "numpy",
+        "pandas",
+        "PIL",
+        "sentence_transformers",
+    ]
+    for dep in deps:
+        ok, detail = _check_dependency(dep)
+        checks.append((ok, f"dep:{dep}", detail))
+        status = "OK" if ok else "FAIL"
+        print(f"  {status:4} {dep} {'' if ok else f'- {detail}'}")
+
+    print("\n[2/4] Local index/data files")
+    artifacts = [
+        DB_CLEAN_DIR / "index.faiss",
+        DB_CLEAN_DIR / "index_meta.json",
+        KNOWLEDGE_DB_DIR / "knowledge.faiss",
+        KNOWLEDGE_DB_DIR / "knowledge_meta.json",
+        DUCKDB_PATH,
+    ]
+    for p in artifacts:
+        ok = p.exists()
+        detail = "present" if ok else "missing"
+        checks.append((ok, f"file:{p.name}", detail))
+        status = "OK" if ok else "FAIL"
+        print(f"  {status:4} {p}")
+
+    print("\n[3/4] DuckDB connectivity")
+    db_ok = True
+    db_detail = "ok"
+    try:
+        hc_db = DBManager()
+        candles = hc_db.conn.execute("SELECT COUNT(*) FROM candles").fetchone()[0]
+        plans = hc_db.conn.execute("SELECT COUNT(*) FROM trading_plans").fetchone()[0]
+        print(f"  OK   candles={candles}, trading_plans={plans}")
+        hc_db.close()
+    except Exception as exc:
+        db_ok = False
+        db_detail = str(exc)
+        print(f"  FAIL {exc}")
+    checks.append((db_ok, "duckdb", db_detail))
+
+    print("\n[4/5] Exchange reachability (Gate.io)")
+    exch_ok = True
+    exch_detail = "ok"
+    try:
+        _call_exchange_with_retry("healthcheck load_markets", exchange.load_markets)
+        ping_symbol = "BTC/USDT:USDT"
+        if ping_symbol not in exchange.markets:
+            ping_symbol = next(iter(exchange.markets))
+        _call_exchange_with_retry(
+            f"healthcheck fetch_ticker {ping_symbol}",
+            exchange.fetch_ticker,
+            ping_symbol,
+        )
+        print(f"  OK   fetch_ticker {ping_symbol}")
+    except Exception as exc:
+        exch_ok = False
+        exch_detail = str(exc)
+        print(f"  FAIL {exc}")
+    checks.append((exch_ok, "exchange", exch_detail))
+
+    print("\n[5/5] QMD search engine (optional)")
+    try:
+        import qmd_client
+
+        qmd_ok = qmd_client.is_available()
+        if qmd_ok:
+            print("  OK   QMD indexed and available")
+        else:
+            print("  WARN QMD installed but no indexed documents")
+    except Exception as exc:
+        qmd_ok = False
+        print(f"  WARN QMD not available: {exc}")
+    # QMD is optional (FAISS fallback exists), so don't add to failure checks
+
+    failures = [c for c in checks if not c[0]]
+    print("\n=== Healthcheck Summary ===")
+    print(f"Passed: {len(checks) - len(failures)} / {len(checks)}")
+    if failures:
+        print("Failed checks:")
+        for _, name, detail in failures:
+            print(f"  - {name}: {detail}")
+    else:
+        print("All checks passed.")
+
+    return len(failures) == 0
+
+
+def scan_market(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECONDS):
+    if profile not in FILTER_PROFILES:
+        print(f"Unknown profile '{profile}', falling back to 'balanced'.")
+        profile = "balanced"
+
     ranges = [(0, 10), (100, 110), (300, 310), (600, 610), (1200, 1210), (2000, 2010)]
-
     target_coins = get_target_coins(ranges)
-
     candidates = []
 
-    print(f"\n开始扫描 {len(target_coins)} 个目标币种 (Starting Scan)...")
+    if not target_coins:
+        print("No target coins available; scan skipped.")
+        return
+
+    print(
+        f"\n开始扫描 {len(target_coins)} 个目标币种 (Starting Scan)... "
+        f"profile={profile}, symbol_timeout={per_symbol_timeout}s"
+    )
+
     for i, symbol in enumerate(target_coins):
         print(f"[{i + 1}/{len(target_coins)}] 正在分析 {symbol}...")
-        df = get_candle_data(symbol, TIMEFRAME)
-        if df is None or len(df) < 20:
-            continue
+        started_at = time.monotonic()
 
-        chart_path = generate_chart(df, symbol)
-
-        # Analyze
         try:
+            df = get_candle_data(symbol, TIMEFRAME)
+            _check_symbol_timeout(symbol, started_at, per_symbol_timeout, "fetch_ltf")
+            if df is None or len(df) < 20:
+                continue
+
+            # Fetch HTF candles for structure analysis
+            htf_df = get_htf_candles(symbol)
+            _check_symbol_timeout(symbol, started_at, per_symbol_timeout, "fetch_htf")
+            if htf_df is not None and htf_df.empty:
+                htf_df = None
+
+            chart_path = generate_chart(df, symbol)
+            _check_symbol_timeout(
+                symbol, started_at, per_symbol_timeout, "render_chart"
+            )
+
             context = signal_engine.analyze_chart(chart_path)
-            patterns = context["patterns"]
+            _check_symbol_timeout(
+                symbol, started_at, per_symbol_timeout, "analyze_context"
+            )
 
-            # Keep if knowledge base returned matches or rules
-            if context["matches"] or context["rules"] or patterns:
-                # Calculate indicators for the plan
-                atr, swing_high, swing_low = calculate_indicators(df)
-                setup = generate_trade_setup(
-                    symbol,
-                    df["close"].iloc[-1],
-                    patterns,
-                    atr,
-                    swing_high,
-                    swing_low,
-                    context,
+            # Generate structured trading plan
+            plan = generate_plan(symbol, TIMEFRAME, df, htf_df, context)
+            _check_symbol_timeout(symbol, started_at, per_symbol_timeout, "build_plan")
+
+            if plan is None:
+                print("  -> 评分不足或无方向，跳过")
+                continue
+
+            passed, failures = _passes_filter_profile(plan, context, profile)
+            if not passed:
+                print(f"  -> {profile}过滤未通过: {', '.join(failures)}")
+                continue
+
+            # Save to DB
+            if not db.has_recent_plan(symbol, hours=24):
+                plan_id = db.save_trading_plan(plan.to_dict())
+                print(
+                    f"  -> 交易计划已保存 (ID: {plan_id}, "
+                    f"Score: {plan.score}, Prob: {plan.probability})"
                 )
 
-                # Save Plan to DB (skip if recent plan exists)
-                if not db.has_recent_plan(symbol, hours=24):
-                    plan_data = {
-                        "symbol": symbol,
-                        "pattern": ",".join(patterns) if patterns else "General",
-                        "direction": setup["direction"],
-                        "entry": setup["entry"],
-                        "stop_loss": setup["stop_loss"],
-                        "target": setup["target"],
-                        "strategy": setup["strategy"],
-                        "atr": atr,
-                    }
-                    plan_id = db.save_trading_plan(plan_data)
-                    print(f"  -> 交易计划已保存 (ID: {plan_id})")
+            candidates.append(_plan_to_candidate(plan, chart_path, context))
 
-                candidates.append(
-                    {
-                        "symbol": symbol,
-                        "price": df["close"].iloc[-1],
-                        "patterns": patterns,
-                        "context": context,
-                        "chart_path": chart_path,
-                        "setup": setup,
-                    }
-                )
+        except TimeoutError as e:
+            print(f"  -> 超时跳过: {e}")
         except Exception as e:
             print(f"分析失败 {symbol}: {e}")
 
@@ -1201,18 +1467,22 @@ def scan_market():
 
     if candidates:
         for c in candidates:
-            setup = c["setup"]
+            p = c["plan"]
+            ex = p.execution
             print(f"\n交易对: {c['symbol']}")
-            print(f"价格: {c['price']}")
-            print(f"策略: {setup['strategy']} ({setup['direction']})")
-            print(f"入场: {setup['entry']}")
-            print(f"止损: {setup['stop_loss']}")
-            print(f"止盈: {setup['target']}")
+            print(f"方向: {ex.direction} | 入场: {ex.entry_type} @ {ex.entry_price}")
+            print(f"止损: {ex.stop_loss} ({ex.stop_reason})")
+            print(f"目标: T1={ex.target_1} T2={ex.target_2} | R:R={ex.risk_reward_2}")
+            print(f"评分: {p.score} | 概率: {p.probability}")
+            print(
+                f"仓位: ${p.risk.position_size_usd:.0f} | 最大亏损: ${p.risk.max_loss_usd:.0f}"
+            )
+            print(f"失效: {p.invalidation.reason}")
             print("-" * 30)
     else:
-        print("未检测到特定形态。")
+        print("未检测到符合条件的交易机会。")
 
-    # Generate reports for coins with detected opportunities
+    # Generate reports
     if candidates:
         print("\n正在生成交易计划报告 (Generating trading plan reports)...")
         generate_html_report(candidates, HTML_REPORT_PATH)
@@ -1220,15 +1490,16 @@ def scan_market():
         generate_pdf_report(candidates, REPORT_PATH)
 
 
-def run_scheduler():
+def run_scheduler(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECONDS):
     print("启动定时扫描任务 (Starting Scheduler)...")
     print("扫描频率: 每 1 小时 (Every 1 Hour)")
     print("目标排名: Top 10, 100-110, 300-310, 600-610, 1200-1210, 2000-2010")
+    print(f"筛选配置: {profile} | 单币超时: {per_symbol_timeout}s")
 
     while True:
         try:
             print(f"\n=== 任务开始于 {datetime.now()} ===")
-            scan_market()
+            scan_market(profile=profile, per_symbol_timeout=per_symbol_timeout)
             print(f"=== 任务完成于 {datetime.now()} ===")
         except Exception as e:
             print(f"任务执行出错: {e}")
@@ -1244,9 +1515,43 @@ if __name__ == "__main__":
     parser.add_argument(
         "--report", action="store_true", help="Generate report from DB data"
     )
+    parser.add_argument(
+        "--healthcheck", action="store_true", help="Run readiness checks and exit"
+    )
+    parser.add_argument(
+        "--scan-once", action="store_true", help="Run one market scan and exit"
+    )
+    parser.add_argument(
+        "--profile",
+        choices=sorted(FILTER_PROFILES.keys()),
+        default="balanced",
+        help="Signal filtering profile",
+    )
+    parser.add_argument(
+        "--symbol-timeout",
+        type=int,
+        default=PER_SYMBOL_TIMEOUT_SECONDS,
+        help="Per-symbol processing timeout budget (seconds)",
+    )
+    parser.add_argument(
+        "--log",
+        type=str,
+        default=None,
+        help="Write output to log file (avoids Windows stdout buffering)",
+    )
     args = parser.parse_args()
 
+    if args.log:
+        log_fh = open(args.log, "w", encoding="utf-8", buffering=1)
+        sys.stdout = log_fh
+        sys.stderr = log_fh
+
+    if args.healthcheck:
+        ok = run_healthcheck()
+        raise SystemExit(0 if ok else 1)
     if args.report:
         generate_report_from_db()
+    elif args.scan_once:
+        scan_market(profile=args.profile, per_symbol_timeout=args.symbol_timeout)
     else:
-        run_scheduler()
+        run_scheduler(profile=args.profile, per_symbol_timeout=args.symbol_timeout)

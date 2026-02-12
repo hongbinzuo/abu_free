@@ -8,6 +8,13 @@ from sentence_transformers import SentenceTransformer
 
 from config import DB_CLEAN_DIR, KNOWLEDGE_DB_DIR, TEXT_MODEL_NAME, VISUAL_MODEL_NAME
 
+try:
+    import qmd_client
+
+    _QMD_AVAILABLE = qmd_client.is_available()
+except Exception:
+    _QMD_AVAILABLE = False
+
 _RESOURCES = None
 
 
@@ -53,7 +60,25 @@ def get_visual_matches(image_path, model, index, metadata, k=3):
 
 
 def get_relevant_rules(query_text, model, index, metadata, k=3):
-    print(f"Searching knowledge base for: '{query_text}'...")
+    """Search knowledge base. Uses QMD if available, falls back to FAISS."""
+    global _QMD_AVAILABLE
+
+    # Re-check once at runtime in case env/path became available after import.
+    if not _QMD_AVAILABLE:
+        try:
+            _QMD_AVAILABLE = qmd_client.is_available()
+        except Exception:
+            _QMD_AVAILABLE = False
+
+    # Try QMD first (hybrid BM25 + vector + reranking)
+    if _QMD_AVAILABLE:
+        print(f"Searching knowledge base via QMD: '{query_text}'...")
+        rules = qmd_client.get_relevant_rules(query_text, n=k)
+        if rules:
+            return rules
+
+    # Fallback: FAISS text search
+    print(f"Searching knowledge base via FAISS: '{query_text}'...")
     vec = model.encode(query_text)
     vec = np.array([vec]).astype("float32")
     faiss.normalize_L2(vec)

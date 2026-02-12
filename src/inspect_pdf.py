@@ -12,7 +12,8 @@ def inspect_pdf(pdf_path, page_num=50):
     text = page.get_text()
     if text.strip():
         print(f"[Text Detected]: Yes ({len(text)} chars)")
-        print(f"Sample: {text[:100].replace('\n', ' ')}...")
+        sample = text[:100].replace("\n", " ")
+        print(f"Sample: {sample}...")
     else:
         print("[Text Detected]: No (Likely a scanned image)")
 

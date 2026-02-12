@@ -47,3 +47,8 @@ DUCKDB_PATH = DATA_DIR / "market_data.duckdb"
 ZOOM_X = 2.0
 ZOOM_Y = 2.0
 PDF_PAGE_LIMIT = 1000  # Set to None to process all pages
+
+# Trading plan defaults
+ACCOUNT_SIZE = float(os.getenv("ACCOUNT_SIZE", "10000"))
+DEFAULT_RISK_PCT = float(os.getenv("DEFAULT_RISK_PCT", "0.01"))
+MIN_PLAN_SCORE = float(os.getenv("MIN_PLAN_SCORE", "0.3"))
