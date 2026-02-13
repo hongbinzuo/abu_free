@@ -18,8 +18,6 @@ import os
 import ccxt
 import mplfinance as mpf
 import pandas as pd
-from PIL import Image, ImageDraw, ImageFont
-
 import signal_engine
 from config import (
     CHARTS_SCAN_DIR,
@@ -30,6 +28,7 @@ from config import (
     MIN_PLAN_SCORE,
 )
 from db_manager import DBManager
+from PIL import Image, ImageDraw, ImageFont
 from trading_plan import generate_plan
 
 # Configuration
@@ -94,6 +93,18 @@ def _fmt_price(value):
     """Format price without scientific notation, trimming trailing zeros."""
     s = f"{value:.10f}"
     return s.rstrip("0").rstrip(".")
+
+
+def _img_to_data_uri(path):
+    """Convert an image file to a base64 data URI for embedding in HTML."""
+    import base64
+
+    try:
+        with open(path, "rb") as f:
+            data = base64.b64encode(f.read()).decode("ascii")
+        return f"data:image/png;base64,{data}"
+    except Exception:
+        return ""
 
 
 def _call_exchange_with_retry(label, fn, *args, retries=EXCHANGE_MAX_RETRIES, **kwargs):
@@ -1113,15 +1124,14 @@ def _build_html_cards(html_parts, candidates):
     for c in candidates:
         setup = c["setup"]
         chart_path = c["chart_path"]
-        # Use relative path for images
-        chart_rel = os.path.relpath(chart_path).replace("\\", "/")
+        chart_src = _img_to_data_uri(chart_path)
 
         html_parts.append(f"""<div class="coin-card">
 <div class="coin-title">{c["symbol"]}
 <div class="coin-subtitle">Price: {c["price"]} | {_risk_header_text(setup)} | {setup.get("analysis_notes", "")}</div>
 </div>
 <div class="coin-body">
-<img class="chart-img" src="{chart_rel}" alt="{c["symbol"]} chart">
+<img class="chart-img" src="{chart_src}" alt="{c["symbol"]} chart">
 """)
         # Trading plan box
         _build_html_plan(html_parts, setup)
@@ -1173,8 +1183,8 @@ def _build_html_similar_charts(html_parts, setup):
         preview = sc.get("preview", "")
         img_html = ""
         if chart_path and os.path.exists(chart_path):
-            rel = os.path.relpath(chart_path).replace("\\", "/")
-            img_html = f'<img src="{rel}" alt="reference chart">'
+            src = _img_to_data_uri(chart_path)
+            img_html = f'<img src="{src}" alt="reference chart">'
         text = notes if notes else preview
         text_escaped = text.replace("&", "&amp;").replace("<", "&lt;")
         html_parts.append(f"""<div class="ref-chart">
