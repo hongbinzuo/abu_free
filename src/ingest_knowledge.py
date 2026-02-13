@@ -3,10 +3,9 @@ import json
 import faiss
 import fitz  # PyMuPDF
 import numpy as np
+from config import KNOWLEDGE_DB_DIR, KNOWLEDGE_SOURCE_DIR, TEXT_MODEL_NAME
 from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
-
-from config import KNOWLEDGE_DB_DIR, KNOWLEDGE_SOURCE_DIR, TEXT_MODEL_NAME
 
 INDEX_PATH = KNOWLEDGE_DB_DIR / "knowledge.faiss"
 META_PATH = KNOWLEDGE_DB_DIR / "knowledge_meta.json"
@@ -29,7 +28,11 @@ def get_pdf_files():
     # so we glob for the pattern "方方土*" or similar if possible,
     # or just all PDFs and filter by name.
     for f in KNOWLEDGE_SOURCE_DIR.glob("*.pdf"):
-        if "方方土" in f.name or "Al Brooks" in f.name:
+        if (
+            "方方土" in f.name
+            or "Al Brooks" in f.name
+            or "Trading Price Action" in f.name
+        ):
             if f not in files:
                 files.append(f)
 
