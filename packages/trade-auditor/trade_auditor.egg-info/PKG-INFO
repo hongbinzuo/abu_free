@@ -1,0 +1,10 @@
+Metadata-Version: 2.4
+Name: trade-auditor
+Version: 0.1.0
+Summary: Bar-by-bar trade signal audit engine
+Requires-Python: >=3.10
+Requires-Dist: pandas
+Provides-Extra: mcp
+Requires-Dist: mcp[cli]; extra == "mcp"
+Requires-Dist: ccxt; extra == "mcp"
+Requires-Dist: duckdb; extra == "mcp"

@@ -1,0 +1,13 @@
+[project]
+name = "trade-auditor"
+version = "0.1.0"
+description = "Bar-by-bar trade signal audit engine"
+requires-python = ">=3.10"
+dependencies = ["pandas"]
+
+[project.optional-dependencies]
+mcp = ["mcp[cli]", "ccxt", "duckdb"]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"

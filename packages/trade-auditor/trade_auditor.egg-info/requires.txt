@@ -1,0 +1,6 @@
+pandas
+
+[mcp]
+mcp[cli]
+ccxt
+duckdb

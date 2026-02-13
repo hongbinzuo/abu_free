@@ -1,0 +1,9 @@
+pyproject.toml
+trade_auditor/__init__.py
+trade_auditor/core.py
+trade_auditor/mcp_server.py
+trade_auditor.egg-info/PKG-INFO
+trade_auditor.egg-info/SOURCES.txt
+trade_auditor.egg-info/dependency_links.txt
+trade_auditor.egg-info/requires.txt
+trade_auditor.egg-info/top_level.txt
