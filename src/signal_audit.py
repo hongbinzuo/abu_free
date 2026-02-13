@@ -11,10 +11,10 @@ from statistics import mean
 
 import ccxt
 import pandas as pd
-from trade_auditor.core import simulate_trade
-
 from config import DUCKDB_PATH
 from db_manager import DBManager
+
+from trade_auditor.core import simulate_trade
 
 # --- Shared instances ---
 
@@ -205,18 +205,25 @@ def run_audit():
         target_1 = _parse_price(row["target_price"])
         target_2 = _parse_price(row["target_2"])
         invalidation_price = row.get("invalidation_price")
-        if isinstance(invalidation_price, float) and pd.isna(invalidation_price):
+        try:
+            if invalidation_price is None or pd.isna(invalidation_price):
+                invalidation_price = None
+        except (TypeError, ValueError):
             invalidation_price = None
         time_stop_bars = row.get("time_stop_bars")
-        if time_stop_bars is None or (
-            isinstance(time_stop_bars, float) and pd.isna(time_stop_bars)
-        ):
+        try:
+            if time_stop_bars is None or pd.isna(time_stop_bars):
+                time_stop_bars = 10
+            else:
+                time_stop_bars = int(time_stop_bars)
+        except (TypeError, ValueError):
             time_stop_bars = 10
-        else:
-            time_stop_bars = int(time_stop_bars)
         direction = row["direction"]
-        entry_type = row.get("entry_type") or "stop"
-        if isinstance(entry_type, float) and pd.isna(entry_type):
+        entry_type = row.get("entry_type")
+        try:
+            if entry_type is None or pd.isna(entry_type):
+                entry_type = "stop"
+        except (TypeError, ValueError):
             entry_type = "stop"
         created_at = pd.Timestamp(row["created_at"]).to_pydatetime()
 
