@@ -129,6 +129,36 @@ class DBManager:
             df.set_index("timestamp", inplace=True)
         return df
 
+    def get_candles_since(self, symbol, timeframe, since_dt):
+        """Retrieve all candles from since_dt onward."""
+        query = """
+            SELECT timestamp, open, high, low, close, volume
+            FROM candles
+            WHERE symbol = ? AND timeframe = ? AND timestamp >= ?
+            ORDER BY timestamp ASC
+        """
+        df = self.conn.execute(query, [symbol, timeframe, since_dt]).fetchdf()
+        if not df.empty:
+            df.set_index("timestamp", inplace=True)
+        return df
+
+    def get_latest_candle_ts(self, symbol, timeframe):
+        """Get the latest candle timestamp for a symbol/timeframe pair."""
+        row = self.conn.execute(
+            "SELECT MAX(timestamp) FROM candles WHERE symbol = ? AND timeframe = ?",
+            [symbol, timeframe],
+        ).fetchone()
+        if row and row[0]:
+            return pd.Timestamp(row[0]).to_pydatetime()
+        return None
+
+    def get_evaluated_plan_ids(self):
+        """Return set of plan_ids that already have a terminal result."""
+        rows = self.conn.execute(
+            "SELECT DISTINCT plan_id FROM plan_results WHERE result NOT IN ('ACTIVE')"
+        ).fetchall()
+        return {r[0] for r in rows}
+
     def save_trading_plan(self, plan_data):
         """Save a generated trading plan. Accepts dict or TradingPlan.to_dict()."""
         next_id = self.conn.execute(

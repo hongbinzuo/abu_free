@@ -66,40 +66,64 @@ def _call_exchange_with_retry(label, fn, *args, retries=EXCHANGE_MAX_RETRIES, **
 
 
 def _fetch_candles_since(symbol, timeframe, since_dt):
-    """Fetch all candles from since_dt to now, paginating in 500-bar batches."""
-    since_ms = int(since_dt.timestamp() * 1000)
-    now_ms = int(datetime.now().timestamp() * 1000)
-    all_ohlcv = []
-    batch_size = 500
+    """
+    Fetch candles from since_dt to now.
+    Uses DB cache first, only fetches missing tail from exchange.
+    Saves new candles back to DB for next run.
+    """
+    # 1. Check DB cache
+    cached = db.get_candles_since(symbol, timeframe, since_dt)
+    latest_ts = db.get_latest_candle_ts(symbol, timeframe)
 
-    while since_ms < now_ms:
+    # 2. Determine what we still need from exchange
+    if latest_ts is not None:
+        # Fetch from latest cached + 1ms to avoid overlap
+        fetch_since_ms = int(latest_ts.timestamp() * 1000) + 1
+    else:
+        fetch_since_ms = int(since_dt.timestamp() * 1000)
+
+    now_ms = int(datetime.now().timestamp() * 1000)
+
+    # 3. Fetch missing candles from exchange
+    new_ohlcv = []
+    batch_size = 500
+    while fetch_since_ms < now_ms:
         ohlcv = _call_exchange_with_retry(
             f"fetch_ohlcv {symbol}",
             exchange.fetch_ohlcv,
             symbol,
             timeframe,
-            since=since_ms,
+            since=fetch_since_ms,
             limit=batch_size,
         )
         if not ohlcv:
             break
-        all_ohlcv.extend(ohlcv)
+        new_ohlcv.extend(ohlcv)
         last_ts = ohlcv[-1][0]
-        if last_ts <= since_ms:
+        if last_ts <= fetch_since_ms:
             break
-        since_ms = last_ts + 1
+        fetch_since_ms = last_ts + 1
         time.sleep(0.1)
 
-    if not all_ohlcv:
-        return pd.DataFrame()
+    # 4. Save new candles to DB
+    if new_ohlcv:
+        new_df = pd.DataFrame(
+            new_ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"]
+        )
+        new_df["timestamp"] = pd.to_datetime(new_df["timestamp"], unit="ms")
+        new_df.set_index("timestamp", inplace=True)
+        new_df = new_df[~new_df.index.duplicated(keep="last")]
+        db.save_candles(symbol, timeframe, new_df)
 
-    df = pd.DataFrame(
-        all_ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"]
-    )
-    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
-    df.set_index("timestamp", inplace=True)
-    df = df[~df.index.duplicated(keep="last")]
-    return df
+        # Merge with cached
+        if not cached.empty:
+            combined = pd.concat([cached, new_df])
+            combined = combined[~combined.index.duplicated(keep="last")]
+            return combined.sort_index()
+        return new_df.sort_index()
+
+    # No new data from exchange, return cached
+    return cached
 
 
 def _determine_same_bar_winner(bar, direction, stop_price, target_price):
@@ -330,7 +354,20 @@ def run_audit():
         print(f"{_ts()} No pending plans found.")
         return
 
-    print(f"{_ts()} Found {len(plans_df)} pending plans to evaluate.")
+    # Skip plans already evaluated with terminal results
+    evaluated_ids = db.get_evaluated_plan_ids()
+    if evaluated_ids:
+        before = len(plans_df)
+        plans_df = plans_df[~plans_df["id"].isin(evaluated_ids)]
+        skipped = before - len(plans_df)
+        if skipped:
+            print(f"{_ts()} Skipping {skipped} already-evaluated plans.")
+
+    if plans_df.empty:
+        print(f"{_ts()} All plans already evaluated.")
+        return
+
+    print(f"{_ts()} {len(plans_df)} plans to evaluate.")
 
     print(f"{_ts()} Loading exchange markets...")
     exchange.load_markets()
