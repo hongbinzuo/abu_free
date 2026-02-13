@@ -9,7 +9,6 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
-
 from config import ACCOUNT_SIZE, DEFAULT_RISK_PCT, MIN_PLAN_SCORE
 
 # --- Data Structures ---
@@ -522,7 +521,7 @@ def build_invalidation(direction, structure, levels, df, patterns=None):
         )
 
     # Time stop: TBTL rule (10 bars, 2 legs)
-    time_stop = 10
+    time_stop = 48
 
     reason = f"价格{'跌破' if direction == 'long' else '突破'} {inv_price:.8f} 或 {struct_cond}"
 
