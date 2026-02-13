@@ -222,6 +222,36 @@ class DBManager:
         count = self.conn.execute(query, [symbol]).fetchone()[0]
         return count > 0
 
+    def get_pending_plans(self):
+        """Fetch all trading plans with status='PENDING'."""
+        query = """
+            SELECT id, symbol, created_at, direction, entry_type,
+                   entry_price, stop_loss, target_price, target_2,
+                   invalidation_price, time_stop_bars, score, probability,
+                   risk_reward
+            FROM trading_plans
+            WHERE status = 'PENDING'
+            ORDER BY created_at ASC
+        """
+        return self.conn.execute(query).fetchdf()
+
+    def save_plan_result(self, plan_id, result, pnl_percent, duration_hours):
+        """Insert a row into plan_results."""
+        self.conn.execute(
+            """
+            INSERT INTO plan_results (plan_id, evaluated_at, result, pnl_percent, duration_hours)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [plan_id, datetime.now(), result, pnl_percent, duration_hours],
+        )
+
+    def update_plan_status(self, plan_id, status):
+        """Update the status column of a trading plan."""
+        self.conn.execute(
+            "UPDATE trading_plans SET status = ? WHERE id = ?",
+            [status, plan_id],
+        )
+
 
 if __name__ == "__main__":
     # Test
