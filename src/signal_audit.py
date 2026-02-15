@@ -82,29 +82,14 @@ def _timeframe_delta(timeframe):
     return timedelta(hours=1)
 
 
-def _adjust_created_at_for_data_lag(created_at, latest_ts, timeframe):
+def _local_to_utc(created_at):
     """
-    Guard against timezone-offset drift between plan.created_at and candle timestamps.
-    If created_at is far ahead of latest candle, shift back by ~8h (common local-vs-UTC drift).
+    Convert created_at from local time (UTC+8) to UTC.
+    plan.created_at is stored as naive local time; candle timestamps are UTC.
     """
-    if latest_ts is None or created_at is None:
+    if created_at is None:
         return created_at
-
-    tf = _timeframe_delta(timeframe)
-    drift = created_at - latest_ts
-    if drift <= tf:
-        return created_at
-
-    # Typical local/UTC drift; adjust to recover the correct signal window.
-    if timedelta(hours=6) <= drift <= timedelta(hours=12):
-        adjusted = created_at - timedelta(hours=8)
-        return min(adjusted, latest_ts - tf)
-
-    # If absurdly ahead, fall back to a conservative recent window.
-    if drift > timedelta(hours=12):
-        return latest_ts - tf * 2
-
-    return created_at
+    return created_at - timedelta(hours=8)
 
 
 def _fetch_candles_since(symbol, timeframe, since_dt):
@@ -292,16 +277,11 @@ def run_audit():
             except (TypeError, ValueError):
                 entry_type = "stop"
             created_at = pd.Timestamp(row["created_at"]).to_pydatetime()
-            latest_cached = dbm.get_latest_candle_ts(symbol, TIMEFRAME)
-            normalized_created_at = _adjust_created_at_for_data_lag(
-                created_at, latest_cached, TIMEFRAME
+            utc_created_at = _local_to_utc(created_at)
+            print(
+                f"  created_at(local): {created_at} -> UTC: {utc_created_at}"
             )
-            if normalized_created_at != created_at:
-                print(
-                    f"  Adjusted created_at for timezone drift: "
-                    f"{created_at} -> {normalized_created_at}"
-                )
-                created_at = normalized_created_at
+            created_at = utc_created_at
 
             if any(v is None for v in [entry_price, stop_loss, target_1]):
                 _mark_invalid_plan(
