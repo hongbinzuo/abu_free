@@ -1,4 +1,5 @@
 import os
+import platform
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -19,7 +20,12 @@ KNOWLEDGE_SOURCE_DIR = Path(
 OCR_CONFIDENCE_THRESHOLD = float(os.getenv("OCR_CONFIDENCE", "0.5"))
 
 # Font for PDF report
-FONT_PATH = os.getenv("FONT_PATH", r"C:\Windows\Fonts\msyh.ttc")
+_DEFAULT_FONT = (
+    r"C:\Windows\Fonts\msyh.ttc"
+    if platform.system() == "Windows"
+    else "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"
+)
+FONT_PATH = os.getenv("FONT_PATH", _DEFAULT_FONT)
 
 # CLIP model for visual embeddings
 VISUAL_MODEL_NAME = "clip-ViT-B-32"

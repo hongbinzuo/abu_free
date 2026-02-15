@@ -1,0 +1,11 @@
+[Unit]
+Description=Abu Free audit timer (daily T+1)
+
+[Timer]
+# 每天触发，加 0~8 小时随机延迟
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=28800
+Persistent=true
+
+[Install]
+WantedBy=timers.target

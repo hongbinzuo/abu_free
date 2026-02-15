@@ -5,6 +5,8 @@ import pandas as pd
 
 from config import DUCKDB_PATH
 
+TERMINAL_RESULTS = ("STOP_LOSS", "TARGET_1", "TARGET_2", "TIME_STOP", "INVALID")
+
 
 class DBManager:
     def __init__(self, db_path=DUCKDB_PATH):
@@ -153,89 +155,114 @@ class DBManager:
         return None
 
     def get_evaluated_plan_ids(self):
-        """Return set of plan_ids that already have a terminal result."""
+        """Return set of plan_ids that already have a true terminal result."""
         rows = self.conn.execute(
-            "SELECT DISTINCT plan_id FROM plan_results WHERE result NOT IN ('ACTIVE')"
+            f"SELECT DISTINCT plan_id FROM plan_results WHERE result IN {TERMINAL_RESULTS}"
         ).fetchall()
         return {r[0] for r in rows}
 
     def save_trading_plan(self, plan_data):
         """Save a generated trading plan. Accepts dict or TradingPlan.to_dict()."""
-        next_id = self.conn.execute(
-            "SELECT COALESCE(MAX(id), 0) + 1 FROM trading_plans"
-        ).fetchone()[0]
+        for attempt in range(5):
+            next_id = self.conn.execute(
+                "SELECT COALESCE(MAX(id), 0) + 1 FROM trading_plans"
+            ).fetchone()[0]
 
-        # Support both old dict format and new TradingPlan format
-        if "execution" in plan_data:
-            # New TradingPlan format
-            ex = plan_data["execution"]
-            risk = plan_data["risk"]
-            inv = plan_data["invalidation"]
-            struct = plan_data["structure"]
-            query = """
-                INSERT INTO trading_plans (
-                    id, symbol, created_at, pattern, direction,
-                    entry_price, stop_loss, target_price, strategy, atr,
-                    market_cycle, htf_trend, cycle_position, entry_type,
-                    target_2, risk_reward, score, probability,
-                    invalidation_price, invalidation_reason, time_stop_bars,
-                    position_size_usd, max_loss_usd
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-            self.conn.execute(
-                query,
-                [
-                    next_id,
-                    plan_data["symbol"],
-                    datetime.now(),
-                    plan_data.get("analysis_summary", ""),
-                    ex["direction"],
-                    str(ex["entry_price"]),
-                    str(ex["stop_loss"]),
-                    str(ex["target_1"]),
-                    ex.get("stop_reason", ""),
-                    None,  # ATR is not computed in the structured planner
-                    struct["cycle"],
-                    struct["htf_trend"],
-                    struct["cycle_position"],
-                    ex["entry_type"],
-                    str(ex["target_2"]),
-                    ex["risk_reward_2"],
-                    plan_data["score"],
-                    plan_data["probability"],
-                    inv["price_level"],
-                    inv["reason"],
-                    inv["time_stop_bars"],
-                    risk["position_size_usd"],
-                    risk["max_loss_usd"],
-                ],
-            )
-        else:
-            # Legacy dict format
-            query = """
-                INSERT INTO trading_plans (
-                    id, symbol, created_at, pattern, direction,
-                    entry_price, stop_loss, target_price, strategy, atr
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-            self.conn.execute(
-                query,
-                [
-                    next_id,
-                    plan_data["symbol"],
-                    datetime.now(),
-                    plan_data["pattern"],
-                    plan_data["direction"],
-                    plan_data["entry"],
-                    plan_data["stop_loss"],
-                    plan_data["target"],
-                    plan_data["strategy"],
-                    float(plan_data["atr"]),
-                ],
-            )
+            try:
+                # Support both old dict format and new TradingPlan format
+                if "execution" in plan_data:
+                    # New TradingPlan format
+                    ex = plan_data["execution"]
+                    risk = plan_data["risk"]
+                    inv = plan_data["invalidation"]
+                    struct = plan_data["structure"]
+                    created_at = plan_data.get("timestamp")
+                    if created_at is None:
+                        created_at = datetime.now()
+                    else:
+                        created_at = pd.Timestamp(created_at).to_pydatetime()
+                        if created_at.tzinfo is not None:
+                            created_at = created_at.replace(tzinfo=None)
+                    query = """
+                        INSERT INTO trading_plans (
+                            id, symbol, created_at, pattern, direction,
+                            entry_price, stop_loss, target_price, strategy, atr,
+                            market_cycle, htf_trend, cycle_position, entry_type,
+                            target_2, risk_reward, score, probability,
+                            invalidation_price, invalidation_reason, time_stop_bars,
+                            position_size_usd, max_loss_usd
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """
+                    self.conn.execute(
+                        query,
+                        [
+                            next_id,
+                            plan_data["symbol"],
+                            created_at,
+                            plan_data.get("analysis_summary", ""),
+                            ex["direction"],
+                            str(ex["entry_price"]),
+                            str(ex["stop_loss"]),
+                            str(ex["target_1"]),
+                            ex.get("stop_reason", ""),
+                            None,  # ATR is not computed in the structured planner
+                            struct["cycle"],
+                            struct["htf_trend"],
+                            struct["cycle_position"],
+                            ex["entry_type"],
+                            str(ex["target_2"]),
+                            ex["risk_reward_2"],
+                            plan_data["score"],
+                            plan_data["probability"],
+                            inv["price_level"],
+                            inv["reason"],
+                            inv["time_stop_bars"],
+                            risk["position_size_usd"],
+                            risk["max_loss_usd"],
+                        ],
+                    )
+                else:
+                    # Legacy dict format
+                    created_at = plan_data.get("created_at")
+                    if created_at is None:
+                        created_at = datetime.now()
+                    else:
+                        created_at = pd.Timestamp(created_at).to_pydatetime()
+                        if created_at.tzinfo is not None:
+                            created_at = created_at.replace(tzinfo=None)
+                    query = """
+                        INSERT INTO trading_plans (
+                            id, symbol, created_at, pattern, direction,
+                            entry_price, stop_loss, target_price, strategy, atr
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """
+                    self.conn.execute(
+                        query,
+                        [
+                            next_id,
+                            plan_data["symbol"],
+                            created_at,
+                            plan_data["pattern"],
+                            plan_data["direction"],
+                            plan_data["entry"],
+                            plan_data["stop_loss"],
+                            plan_data["target"],
+                            plan_data["strategy"],
+                            float(plan_data["atr"]),
+                        ],
+                    )
+                return next_id
+            except duckdb.Error as exc:
+                err = str(exc).lower()
+                is_id_conflict = (
+                    "duplicate key" in err or "unique" in err or "primary key" in err
+                )
+                if is_id_conflict and attempt < 4:
+                    continue
+                raise
 
-        return next_id
+        raise RuntimeError("Failed to insert trading plan after ID collision retries")
 
     def get_recent_plans(self, limit=10):
         df = self.conn.execute(

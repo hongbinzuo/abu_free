@@ -1,0 +1,20 @@
+[Unit]
+Description=Abu Free signal audit (T+1)
+After=network-online.target
+Wants=network-online.target
+Conflicts=abu-scan.service
+
+[Service]
+Type=oneshot
+User=abu
+WorkingDirectory=/opt/abu_free/src
+ExecStart=/opt/abu_free/.venv/bin/python signal_audit.py --log /opt/abu_free/logs/audit.log
+TimeoutStartSec=1800
+Environment=PYTHONUNBUFFERED=1
+
+# 资源限制：保护 VPS 上的 web 服务
+MemoryMax=1G
+MemoryHigh=768M
+CPUQuota=50%
+Nice=10
+IOSchedulingClass=idle

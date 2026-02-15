@@ -10,6 +10,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 from config import ACCOUNT_SIZE, DEFAULT_RISK_PCT, MIN_PLAN_SCORE
+from pattern_geometry import detect_wedge_geometry
 
 # --- Data Structures ---
 
@@ -79,6 +80,7 @@ class TradingPlan:
     probability: float
     visual_matches: list = field(default_factory=list)
     knowledge_rules: list = field(default_factory=list)
+    geometry: dict = field(default_factory=dict)
     analysis_summary: str = ""
 
     def to_dict(self):
@@ -339,14 +341,41 @@ def score_setup(patterns, structure, levels, df, context=None):
 
     # 5. Knowledge base context (0-0.1)
     if context:
-        rules_count = len(context.get("rules", []))
+        rules_count = int(context.get("rule_quality_count", len(context.get("rules", []))))
         matches_count = len(context.get("matches", []))
         if rules_count >= 2 and matches_count >= 2:
             score += 0.1
         elif rules_count >= 1 or matches_count >= 1:
             score += 0.05
 
+    # 6. Geometry confirmation bonus/penalty (-0.1 to +0.1)
+    geom = context.get("geometry") if context else None
+    if geom:
+        g_score = float(geom.get("geometry_score", 0.0))
+        if geom.get("confirmed"):
+            score += min(0.1, g_score * 0.1)
+        elif "wedge" in patterns:
+            # If wedge keyword exists but geometry fails, penalize slightly.
+            score -= 0.1
+
     return round(min(score, 1.0), 2)
+
+
+def _apply_geometry_confirmation(patterns, geometry):
+    """Use OHLC geometry as a gate for wedge-like keyword signals."""
+    patterns = list(patterns or [])
+    has_wedge_keyword = "wedge" in patterns
+    wedge_confirmed = bool(geometry.get("confirmed")) and geometry.get("wedge_type") in (
+        "rising_wedge",
+        "falling_wedge",
+    )
+
+    if has_wedge_keyword and not wedge_confirmed:
+        patterns = [p for p in patterns if p != "wedge"]
+    elif not has_wedge_keyword and wedge_confirmed and geometry.get("geometry_score", 0) >= 0.7:
+        patterns.append("wedge")
+
+    return patterns
 
 
 def calculate_risk(entry_price, stop_loss, account_size, risk_pct):
@@ -480,9 +509,8 @@ def _calc_stop_loss(direction, levels, df, atr):
                 candidates.append((nearest_res, "最近阻力位上方"))
         candidates.append((signal_bar_high, "信号K线高点上方"))
 
-        # For short: stop must be ABOVE entry, pick the highest candidate
-        # that still represents a tight, structure-based stop
-        best = max(candidates, key=lambda x: x[0])
+        # For short: stop must be ABOVE entry, pick the closest valid level.
+        best = min(candidates, key=lambda x: x[0])
         stop = best[0] + atr * 0.1
         return round(stop, 8), best[1]
 
@@ -578,7 +606,12 @@ def generate_plan(
     if df is None or len(df) < 20:
         return None
 
-    patterns = context.get("patterns", []) if context else []
+    context = dict(context or {})
+    raw_patterns = context.get("patterns", [])
+    geometry = detect_wedge_geometry(df)
+    patterns = _apply_geometry_confirmation(raw_patterns, geometry)
+    context["patterns"] = patterns
+    context["geometry"] = geometry
 
     # 1. Structure analysis
     structure = analyze_structure(df, htf_df)
@@ -616,13 +649,23 @@ def generate_plan(
     summary_parts.append(f"HTF: {structure.htf_trend}")
     if patterns:
         summary_parts.append(f"形态: {', '.join(patterns)}")
+    if geometry.get("wedge_type"):
+        summary_parts.append(
+            f"几何: {geometry.get('wedge_type')} "
+            f"(score={geometry.get('geometry_score', 0):.2f}, "
+            f"breakout={'Y' if geometry.get('breakout_confirmed') else 'N'})"
+        )
     summary_parts.append(f"方向: {direction} | R:R {execution.risk_reward_2}")
     analysis_summary = " | ".join(summary_parts)
+
+    signal_ts = pd.Timestamp(df.index[-1]).to_pydatetime()
+    if signal_ts.tzinfo is not None:
+        signal_ts = signal_ts.replace(tzinfo=None)
 
     return TradingPlan(
         symbol=symbol,
         timeframe=timeframe,
-        timestamp=datetime.now(),
+        timestamp=signal_ts,
         structure=structure,
         levels=levels,
         execution=execution,
@@ -632,5 +675,6 @@ def generate_plan(
         probability=probability,
         visual_matches=context.get("matches", []) if context else [],
         knowledge_rules=context.get("rules", []) if context else [],
+        geometry=geometry,
         analysis_summary=analysis_summary,
     )

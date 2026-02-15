@@ -18,6 +18,52 @@ except Exception:
 _RESOURCES = None
 
 
+def _is_low_quality_rule_text(text):
+    """Filter out noisy snippets (diff hunks, tiny fragments, gibberish-like text)."""
+    if not text:
+        return True
+    t = str(text).strip()
+    if len(t) < 24:
+        return True
+
+    low = t.lower()
+    if (
+        low.startswith("@@")
+        or " @@ " in low
+        or low.startswith("diff --git")
+        or "+++ " in low
+        or "--- " in low
+    ):
+        return True
+
+    # Very symbol-heavy snippets are usually parsing artifacts, not trading rules.
+    alpha_num = sum(ch.isalnum() for ch in t)
+    if alpha_num == 0:
+        return True
+    symbol_ratio = 1.0 - alpha_num / max(len(t), 1)
+    return symbol_ratio > 0.55
+
+
+def _sanitize_rules(rules):
+    """Drop low-quality rules and de-duplicate by source+page+text prefix."""
+    clean = []
+    seen = set()
+    for r in rules or []:
+        text = (r or {}).get("text", "")
+        if _is_low_quality_rule_text(text):
+            continue
+        key = (
+            (r or {}).get("source", ""),
+            str((r or {}).get("page", "")),
+            str(text).strip()[:80],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        clean.append(r)
+    return clean
+
+
 def load_resources():
     global _RESOURCES
     if _RESOURCES:
@@ -74,8 +120,9 @@ def get_relevant_rules(query_text, model, index, metadata, k=3):
     if _QMD_AVAILABLE:
         print(f"Searching knowledge base via QMD: '{query_text}'...")
         rules = qmd_client.get_relevant_rules(query_text, n=k)
-        if rules:
-            return rules
+        clean_rules = _sanitize_rules(rules)
+        if clean_rules:
+            return clean_rules
 
     # Fallback: FAISS text search
     print(f"Searching knowledge base via FAISS: '{query_text}'...")
@@ -90,7 +137,7 @@ def get_relevant_rules(query_text, model, index, metadata, k=3):
         idx = str(idxs[0][i])
         if idx in metadata:
             rules.append(metadata[idx])
-    return rules
+    return _sanitize_rules(rules)
 
 
 def analyze_chart(image_path):
@@ -147,11 +194,14 @@ def analyze_chart(image_path):
             "price action entry", text_model, know_index, know_meta
         )
 
+    rules = _sanitize_rules(rules)
+
     return {
         "image_path": image_path,
         "patterns": list(keywords),
         "matches": matches,
         "rules": rules,
+        "rule_quality_count": len(rules),
     }
 
 

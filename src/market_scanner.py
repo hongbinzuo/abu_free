@@ -42,6 +42,10 @@ TXT_REPORT_PATH = Path("scan_report.txt")
 EXCHANGE_MAX_RETRIES = int(os.getenv("EXCHANGE_MAX_RETRIES", "3"))
 EXCHANGE_BACKOFF_SECONDS = float(os.getenv("EXCHANGE_BACKOFF_SECONDS", "1.5"))
 PER_SYMBOL_TIMEOUT_SECONDS = int(os.getenv("PER_SYMBOL_TIMEOUT_SECONDS", "120"))
+MIN_LAST_VOLUME = float(os.getenv("MIN_LAST_VOLUME", "0"))
+MIN_AVG_QUOTE_VOLUME_24H = float(os.getenv("MIN_AVG_QUOTE_VOLUME_24H", "5000"))
+MIN_LAST_RANGE_PCT = float(os.getenv("MIN_LAST_RANGE_PCT", "0.02"))
+MAX_CANDLE_STALENESS_HOURS = float(os.getenv("MAX_CANDLE_STALENESS_HOURS", "3.0"))
 
 FILTER_PROFILES = {
     "balanced": {
@@ -79,7 +83,7 @@ STABLECOINS = [
 CHART_DIR.mkdir(parents=True, exist_ok=True)
 
 # Shared instances
-db = DBManager()
+db = None
 exchange = ccxt.gateio(
     {
         "enableRateLimit": True,
@@ -89,10 +93,22 @@ exchange = ccxt.gateio(
 )
 
 
+def _get_db():
+    """Lazily open DB connection so long-running schedulers can release locks."""
+    global db
+    if db is None or db.conn is None:
+        db = DBManager()
+    return db
+
+
 def _fmt_price(value):
     """Format price without scientific notation, trimming trailing zeros."""
     s = f"{value:.10f}"
     return s.rstrip("0").rstrip(".")
+
+
+def _utcnow_naive():
+    return pd.Timestamp.utcnow().tz_localize(None).to_pydatetime()
 
 
 def _img_to_data_uri(path):
@@ -319,12 +335,13 @@ def _freshness_window(timeframe):
 
 
 def get_candle_data(symbol, timeframe, limit=LIMIT):
+    dbm = _get_db()
     # Check DB cache first
-    df = db.get_candles(symbol, timeframe, limit=limit)
+    df = dbm.get_candles(symbol, timeframe, limit=limit)
 
     if not df.empty:
         last_ts = pd.Timestamp(df.index.max()).to_pydatetime().replace(tzinfo=None)
-        if last_ts > datetime.now() - _freshness_window(timeframe):
+        if last_ts > _utcnow_naive() - _freshness_window(timeframe):
             return df
 
     # Fetch from API
@@ -345,7 +362,7 @@ def get_candle_data(symbol, timeframe, limit=LIMIT):
         df.set_index("timestamp", inplace=True)
 
         # Save to DB
-        db.save_candles(symbol, timeframe, df)
+        dbm.save_candles(symbol, timeframe, df)
 
         return df
     except Exception as e:
@@ -376,6 +393,46 @@ def calculate_indicators(df):
     swing_low = df["low"].rolling(20).min().iloc[-1]
 
     return atr, swing_high, swing_low
+
+
+def _passes_market_quality_filters(df, symbol):
+    """
+    Ensure a symbol is tradable enough for live signal generation.
+    Filters out stale candles, zero-volume bars, and very low-liquidity symbols.
+    """
+    if df is None or df.empty:
+        return False, "empty_df"
+
+    last_ts = pd.Timestamp(df.index[-1]).to_pydatetime().replace(tzinfo=None)
+    staleness_h = (_utcnow_naive() - last_ts).total_seconds() / 3600.0
+    if staleness_h > MAX_CANDLE_STALENESS_HOURS:
+        return False, f"stale_candle>{MAX_CANDLE_STALENESS_HOURS:.1f}h ({staleness_h:.1f}h)"
+
+    last_bar = df.iloc[-1]
+    last_vol = float(last_bar["volume"])
+    if last_vol <= MIN_LAST_VOLUME:
+        return False, f"last_volume<=min ({last_vol:.2f}<={MIN_LAST_VOLUME:.2f})"
+
+    avg_quote_vol_24h = float((df["close"] * df["volume"]).tail(24).mean())
+    if avg_quote_vol_24h < MIN_AVG_QUOTE_VOLUME_24H:
+        return False, (
+            f"avg_quote_vol_24h<{MIN_AVG_QUOTE_VOLUME_24H:.0f} "
+            f"({avg_quote_vol_24h:.0f})"
+        )
+
+    close = float(last_bar["close"])
+    last_range_pct = (
+        (float(last_bar["high"]) - float(last_bar["low"])) / close * 100.0
+        if close > 0
+        else 0.0
+    )
+    if last_range_pct < MIN_LAST_RANGE_PCT:
+        return False, (
+            f"last_range_pct<{MIN_LAST_RANGE_PCT:.3f}% "
+            f"({last_range_pct:.4f}%)"
+        )
+
+    return True, ""
 
 
 def generate_chart(df, symbol):
@@ -1459,117 +1516,129 @@ def run_healthcheck():
 
 
 def scan_market(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECONDS):
+    dbm = _get_db()
     if profile not in FILTER_PROFILES:
         print(f"Unknown profile '{profile}', falling back to 'balanced'.")
         profile = "balanced"
 
-    target_coins = get_all_perp_coins()
-    candidates = []
+    try:
+        target_coins = get_all_perp_coins()
+        candidates = []
 
-    if not target_coins:
-        print("No target coins available; scan skipped.")
-        return
+        if not target_coins:
+            print("No target coins available; scan skipped.")
+            return
 
-    scan_start = datetime.now()
-    print(
-        f"\n[{scan_start:%Y-%m-%d %H:%M:%S}] "
-        f"开始扫描 {len(target_coins)} 个目标币种 (Starting Scan)... "
-        f"profile={profile}, symbol_timeout={per_symbol_timeout}s"
-    )
-
-    for i, symbol in enumerate(target_coins):
+        scan_start = datetime.now()
         print(
-            f"[{datetime.now():%H:%M:%S}] [{i + 1}/{len(target_coins)}] 正在分析 {symbol}..."
+            f"\n[{scan_start:%Y-%m-%d %H:%M:%S}] "
+            f"开始扫描 {len(target_coins)} 个目标币种 (Starting Scan)... "
+            f"profile={profile}, symbol_timeout={per_symbol_timeout}s"
         )
-        started_at = time.monotonic()
 
-        try:
-            df = get_candle_data(symbol, TIMEFRAME)
-            _check_symbol_timeout(symbol, started_at, per_symbol_timeout, "fetch_ltf")
-            if df is None or len(df) < 20:
-                continue
-
-            # Fetch HTF candles for structure analysis
-            htf_df = get_htf_candles(symbol)
-            _check_symbol_timeout(symbol, started_at, per_symbol_timeout, "fetch_htf")
-            if htf_df is not None and htf_df.empty:
-                htf_df = None
-
-            chart_path = generate_chart(df, symbol)
-            _check_symbol_timeout(
-                symbol, started_at, per_symbol_timeout, "render_chart"
+        for i, symbol in enumerate(target_coins):
+            print(
+                f"[{datetime.now():%H:%M:%S}] [{i + 1}/{len(target_coins)}] 正在分析 {symbol}..."
             )
+            started_at = time.monotonic()
 
-            context = signal_engine.analyze_chart(chart_path)
-            _check_symbol_timeout(
-                symbol, started_at, per_symbol_timeout, "analyze_context"
-            )
+            try:
+                df = get_candle_data(symbol, TIMEFRAME)
+                _check_symbol_timeout(symbol, started_at, per_symbol_timeout, "fetch_ltf")
+                if df is None or len(df) < 20:
+                    continue
+                ok, reason = _passes_market_quality_filters(df, symbol)
+                if not ok:
+                    print(f"  -> [{datetime.now():%H:%M:%S}] 市场质量过滤跳过: {reason}")
+                    continue
 
-            # Generate structured trading plan
-            plan = generate_plan(symbol, TIMEFRAME, df, htf_df, context)
-            _check_symbol_timeout(symbol, started_at, per_symbol_timeout, "build_plan")
-
-            if plan is None:
-                print(f"  -> [{datetime.now():%H:%M:%S}] 评分不足或无方向，跳过")
-                continue
-
-            passed, failures = _passes_filter_profile(plan, context, profile)
-            if not passed:
-                print(
-                    f"  -> [{datetime.now():%H:%M:%S}] {profile}过滤未通过: {', '.join(failures)}"
+                # Fetch HTF candles for structure analysis
+                htf_df = get_htf_candles(symbol)
+                _check_symbol_timeout(
+                    symbol, started_at, per_symbol_timeout, "fetch_htf"
                 )
-                continue
+                if htf_df is not None and htf_df.empty:
+                    htf_df = None
 
-            # Save to DB
-            if not db.has_recent_plan(symbol, hours=24):
-                plan_id = db.save_trading_plan(plan.to_dict())
-                print(
-                    f"  -> [{datetime.now():%H:%M:%S}] 交易计划已保存 (ID: {plan_id}, "
-                    f"Score: {plan.score}, Prob: {plan.probability})"
+                chart_path = generate_chart(df, symbol)
+                _check_symbol_timeout(
+                    symbol, started_at, per_symbol_timeout, "render_chart"
                 )
 
-            candidates.append(_plan_to_candidate(plan, chart_path, context))
+                context = signal_engine.analyze_chart(chart_path)
+                _check_symbol_timeout(
+                    symbol, started_at, per_symbol_timeout, "analyze_context"
+                )
 
-        except TimeoutError as e:
-            print(f"  -> [{datetime.now():%H:%M:%S}] 超时跳过: {e}")
-        except Exception as e:
-            print(f"[{datetime.now():%H:%M:%S}] 分析失败 {symbol}: {e}")
+                # Generate structured trading plan
+                plan = generate_plan(symbol, TIMEFRAME, df, htf_df, context)
+                _check_symbol_timeout(
+                    symbol, started_at, per_symbol_timeout, "build_plan"
+                )
 
-    # Output Results
-    scan_end = datetime.now()
-    elapsed = (scan_end - scan_start).total_seconds()
-    print(f"\n[{scan_end:%Y-%m-%d %H:%M:%S}] 扫描完成，耗时 {elapsed:.1f}s")
-    print("=" * 50)
-    print("扫描结果 (SCAN RESULTS)")
-    print("=" * 50)
+                if plan is None:
+                    print(f"  -> [{datetime.now():%H:%M:%S}] 评分不足或无方向，跳过")
+                    continue
 
-    if candidates:
-        for c in candidates:
-            p = c["plan"]
-            ex = p.execution
-            print(f"\n交易对: {c['symbol']}")
-            print(
-                f"方向: {ex.direction} | 入场: {ex.entry_type} @ {_fmt_price(ex.entry_price)}"
-            )
-            print(f"止损: {_fmt_price(ex.stop_loss)} ({ex.stop_reason})")
-            print(
-                f"目标: T1={_fmt_price(ex.target_1)} T2={_fmt_price(ex.target_2)} | R:R={ex.risk_reward_2}"
-            )
-            print(f"评分: {p.score} | 概率: {p.probability}")
-            print(
-                f"仓位: ${p.risk.position_size_usd:.0f} | 最大亏损: ${p.risk.max_loss_usd:.0f}"
-            )
-            print(f"失效: {p.invalidation.reason}")
-            print("-" * 30)
-    else:
-        print("未检测到符合条件的交易机会。")
+                passed, failures = _passes_filter_profile(plan, context, profile)
+                if not passed:
+                    print(
+                        f"  -> [{datetime.now():%H:%M:%S}] {profile}过滤未通过: {', '.join(failures)}"
+                    )
+                    continue
 
-    # Generate reports
-    if candidates:
-        print("\n正在生成交易计划报告 (Generating trading plan reports)...")
-        generate_html_report(candidates, HTML_REPORT_PATH)
-        generate_txt_report(candidates, TXT_REPORT_PATH)
-        generate_pdf_report(candidates, REPORT_PATH)
+                # Save to DB
+                if not dbm.has_recent_plan(symbol, hours=24):
+                    plan_id = dbm.save_trading_plan(plan.to_dict())
+                    print(
+                        f"  -> [{datetime.now():%H:%M:%S}] 交易计划已保存 (ID: {plan_id}, "
+                        f"Score: {plan.score}, Prob: {plan.probability})"
+                    )
+
+                candidates.append(_plan_to_candidate(plan, chart_path, context))
+
+            except TimeoutError as e:
+                print(f"  -> [{datetime.now():%H:%M:%S}] 超时跳过: {e}")
+            except Exception as e:
+                print(f"[{datetime.now():%H:%M:%S}] 分析失败 {symbol}: {e}")
+
+        # Output Results
+        scan_end = datetime.now()
+        elapsed = (scan_end - scan_start).total_seconds()
+        print(f"\n[{scan_end:%Y-%m-%d %H:%M:%S}] 扫描完成，耗时 {elapsed:.1f}s")
+        print("=" * 50)
+        print("扫描结果 (SCAN RESULTS)")
+        print("=" * 50)
+
+        if candidates:
+            for c in candidates:
+                p = c["plan"]
+                ex = p.execution
+                print(f"\n交易对: {c['symbol']}")
+                print(
+                    f"方向: {ex.direction} | 入场: {ex.entry_type} @ {_fmt_price(ex.entry_price)}"
+                )
+                print(f"止损: {_fmt_price(ex.stop_loss)} ({ex.stop_reason})")
+                print(
+                    f"目标: T1={_fmt_price(ex.target_1)} T2={_fmt_price(ex.target_2)} | R:R={ex.risk_reward_2}"
+                )
+                print(f"评分: {p.score} | 概率: {p.probability}")
+                print(
+                    f"仓位: ${p.risk.position_size_usd:.0f} | 最大亏损: ${p.risk.max_loss_usd:.0f}"
+                )
+                print(f"失效: {p.invalidation.reason}")
+                print("-" * 30)
+        else:
+            print("未检测到符合条件的交易机会。")
+
+        # Generate reports
+        if candidates:
+            print("\n正在生成交易计划报告 (Generating trading plan reports)...")
+            generate_html_report(candidates, HTML_REPORT_PATH)
+            generate_txt_report(candidates, TXT_REPORT_PATH)
+            generate_pdf_report(candidates, REPORT_PATH)
+    finally:
+        dbm.close()
 
 
 def run_scheduler(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECONDS):

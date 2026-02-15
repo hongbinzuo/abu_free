@@ -1,0 +1,19 @@
+[Unit]
+Description=Abu Free market scanner (one-shot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=abu
+WorkingDirectory=/opt/abu_free/src
+ExecStart=/opt/abu_free/.venv/bin/python market_scanner.py --scan-once --profile balanced --log /opt/abu_free/logs/scan.log
+TimeoutStartSec=3600
+Environment=PYTHONUNBUFFERED=1
+
+# 资源限制：保护 VPS 上的 web 服务
+MemoryMax=2G
+MemoryHigh=1536M
+CPUQuota=80%
+Nice=10
+IOSchedulingClass=idle

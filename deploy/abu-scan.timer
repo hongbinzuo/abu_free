@@ -1,0 +1,13 @@
+[Unit]
+Description=Abu Free scanner timer (randomized)
+
+[Timer]
+# 每天触发 2 次，每次加 0~12 小时随机延迟
+# 实际执行时间完全不可预测，均匀分布在 24 小时内
+OnCalendar=*-*-* 00:00:00
+OnCalendar=*-*-* 12:00:00
+RandomizedDelaySec=43200
+Persistent=true
+
+[Install]
+WantedBy=timers.target
