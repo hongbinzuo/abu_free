@@ -26,6 +26,7 @@ from config import (
     FONT_PATH,
     KNOWLEDGE_DB_DIR,
     MIN_PLAN_SCORE,
+    SCAN_OUTPUT_DIR,
 )
 from db_manager import DBManager
 from PIL import Image, ImageDraw, ImageFont
@@ -35,9 +36,14 @@ from trading_plan import generate_plan
 CHART_DIR = CHARTS_SCAN_DIR
 TIMEFRAME = "1h"
 LIMIT = 100
-REPORT_PATH = Path("scan_report.pdf")
-HTML_REPORT_PATH = Path("scan_report.html")
-TXT_REPORT_PATH = Path("scan_report.txt")
+
+
+def _get_scan_output_dir():
+    """Create and return a timestamped scan output directory."""
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = SCAN_OUTPUT_DIR / ts
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
 
 EXCHANGE_MAX_RETRIES = int(os.getenv("EXCHANGE_MAX_RETRIES", "3"))
 EXCHANGE_BACKOFF_SECONDS = float(os.getenv("EXCHANGE_BACKOFF_SECONDS", "1.5"))
@@ -785,8 +791,11 @@ def _compute_coin_metrics(df):
     }
 
 
-def generate_report_from_db(output_path=REPORT_PATH):
+def generate_report_from_db(output_path=None):
     """Generate trading plan PDF report for all coins from DB data."""
+    if output_path is None:
+        out_dir = _get_scan_output_dir()
+        output_path = out_dir / "scan_report.pdf"
     print("Reading candle data from DB...")
     report_db = DBManager()
     symbols = report_db.conn.execute(
@@ -1633,10 +1642,11 @@ def scan_market(profile="balanced", per_symbol_timeout=PER_SYMBOL_TIMEOUT_SECOND
 
         # Generate reports
         if candidates:
-            print("\n正在生成交易计划报告 (Generating trading plan reports)...")
-            generate_html_report(candidates, HTML_REPORT_PATH)
-            generate_txt_report(candidates, TXT_REPORT_PATH)
-            generate_pdf_report(candidates, REPORT_PATH)
+            out_dir = _get_scan_output_dir()
+            print(f"\n正在生成交易计划报告 -> {out_dir}")
+            generate_html_report(candidates, out_dir / "scan_report.html")
+            generate_txt_report(candidates, out_dir / "scan_report.txt")
+            generate_pdf_report(candidates, out_dir / "scan_report.pdf")
     finally:
         dbm.close()
 

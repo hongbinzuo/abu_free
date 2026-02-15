@@ -45,6 +45,7 @@ NOTES_DIR = DATA_DIR / "notes"
 DB_DIR = DATA_DIR / "db"
 DB_CLEAN_DIR = DATA_DIR / "db_clean"
 KNOWLEDGE_DB_DIR = DATA_DIR / "knowledge_db"
+SCAN_OUTPUT_DIR = DATA_DIR / "scan"
 
 # DuckDB
 DUCKDB_PATH = DATA_DIR / "market_data.duckdb"
